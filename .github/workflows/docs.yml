@@ -32,7 +32,7 @@ jobs:
       # the manifest, so the action installs it via its cargo-binstall fallback from lychee's
       # release binaries. Pinned to a commit SHA (CodeQL requires SHAs for third-party actions).
       - name: Install just and lychee
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: just,lychee
 
