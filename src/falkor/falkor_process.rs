@@ -228,7 +228,7 @@ async fn fill_memory_and_cpu_metrics(sys: Arc<Mutex<System>>) -> BenchmarkResult
 }
 
 fn get_falkor_server_pid() -> Option<u32> {
-    let system = System::new_all();
+    let system = System::new_all().ok()?;
     let res = system.processes().iter().find(|(_, process)| {
         if let Some(name_str) = process.name().to_str() {
             name_str == "redis-server"

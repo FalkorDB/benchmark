@@ -15,7 +15,9 @@ where
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
 
     let handle = tokio::spawn(async move {
-        let system = Arc::new(Mutex::new(System::new_all()));
+        let system = Arc::new(Mutex::new(
+            System::new_all().expect("failed to initialize sysinfo System"),
+        ));
         let sys = system.clone();
         if let Err(e) = measure(sys).await {
             info!("Error reporting metrics: {:?}", e);
