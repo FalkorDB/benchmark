@@ -755,7 +755,7 @@ fn parse_docker_mem_usage_to_bytes(s: &str) -> Option<i64> {
 
 fn sample_local_redis_server_rss_bytes() -> Option<i64> {
     use sysinfo::{Pid, System};
-    let mut system = System::new_all();
+    let mut system = System::new_all().ok()?;
     system.refresh_all();
     let pid = system.processes().iter().find_map(|(pid, process)| {
         let name = process.name().to_str().unwrap_or("");
@@ -1685,5 +1685,11 @@ used_memory_peak:999
         ]);
         assert!(parse_graph_memory_snapshot(value).is_none());
         assert!(parse_graph_memory_snapshot(Value::Nil).is_none());
+    }
+
+    #[test]
+    fn sample_local_redis_server_rss_bytes_handles_sysinfo_result() {
+        // Exercises System::new_all() -> Result path; missing redis-server yields None.
+        let _ = sample_local_redis_server_rss_bytes();
     }
 }
