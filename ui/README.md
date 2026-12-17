@@ -20,6 +20,18 @@ You can start editing the page by modifying `app/page.tsx`. The page auto-update
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
+## Benchmark memory charts
+
+The dashboard and PDF memory section use `runs[].result.memory` sampled RAM peaks,
+not `base-dataset-bytes`. Byte-valued measurements display in MiB/GiB with their
+source and sampling scope. Comparison ratios require positive, complete
+measurements with identical sources and sampling intervals across all selected
+engines. Missing readings show N/A; legacy strings and dataset/store footprint
+figures are listed separately and do not support RAM-efficiency claims.
+
+See the repository [memory measurement documentation](../readme.md#memory-measurements)
+for Docker/PID configuration and sampling limitations.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

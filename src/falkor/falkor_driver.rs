@@ -259,17 +259,17 @@ impl Falkor<Started> {
             }
         }
 
-        // --- Layer 4: host process RSS (local redis-server only) ---
-        if let Some(bytes) = sample_local_redis_server_rss_bytes() {
-            // Historical gauge is documented as bytes in lib.rs; process.memory() is KiB in sysinfo.
-            // Store KiB here for backward compatibility with format_mem_from_kib in aggregator.
-            let kib = bytes / 1024;
-            FALKOR_MEM_USAGE_GAUGE.set(kib);
-            info!(
-                "memory layer process: redis-server rss_bytes={} ({:.1} MiB)",
-                bytes,
-                bytes as f64 / (1024.0 * 1024.0)
-            );
+        // An external endpoint must never inherit an unrelated host redis-server's RSS.
+        // Canonical RAM uses memory_metrics' explicit PID/container targeting instead.
+        if self.endpoint.is_none() {
+            if let Some(bytes) = sample_local_redis_server_rss_bytes() {
+                FALKOR_MEM_USAGE_GAUGE.set(bytes);
+                info!(
+                    "memory layer process: redis-server rss_bytes={} ({:.1} MiB)",
+                    bytes,
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
         }
     }
 
@@ -766,8 +766,8 @@ fn sample_local_redis_server_rss_bytes() -> Option<i64> {
         }
     })?;
     let process = system.process(Pid::from(pid as usize))?;
-    // sysinfo::Process::memory returns KiB
-    Some((process.memory() as i64).saturating_mul(1024))
+    // sysinfo::Process::memory returns bytes.
+    Some(process.memory().min(i64::MAX as u64) as i64)
 }
 
 fn redis_value_to_string(v: &redis::Value) -> Option<String> {
