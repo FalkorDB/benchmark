@@ -12,6 +12,16 @@ import VerticalBarChart from "./VerticalBarChart";
 import MemoryBarChart from "./MemoryBarChart";
 import { exportDashboardToPdf } from "../lib/export-dashboard-pdf";
 import { normalizeVendor } from "../lib/vendorColors";
+import {
+  computeComparableMemoryAdvantageRatios,
+  computeComparableMemoryMinMaxRatio,
+  describeMemoryMeasurementScope,
+  footprintEntries,
+  legacyUnverifiedEntries,
+  resolveRunMemory,
+  toMemoryBarDatum,
+  type ResolvedMemory,
+} from "../lib/memoryDisplay";
 type RunsManifest = Record<string, { filename: string; timestamp: number }[]>;
 
 const filterDataByVendors = (
@@ -195,7 +205,10 @@ export default function DashBoard({
     {
       vendor: string;
       histogram: number[];
+      /** Legacy unrealistic memory string (unverified). */
       memory: string;
+      ramUsage?: string;
+      measuredMemory?: unknown;
       baseDatasetBytes?: number;
     }[]
   >([]);
@@ -570,6 +583,7 @@ export default function DashBoard({
             vendor,
             histogram: normalizeHistogram(histogram_for_type[selectedQuery]),
             memory,
+            ramUsage: memory,
           }))
           .filter((entry) => entry.histogram.length > 0)
       );
@@ -587,6 +601,8 @@ export default function DashBoard({
               run?.result?.histogram_for_type?.[selectedQuery]
             ),
             memory: run?.result?.["ram-usage"] ?? "",
+            ramUsage: run?.result?.["ram-usage"] ?? "",
+            measuredMemory: run?.result?.memory,
             baseDatasetBytes: run?.result?.["base-dataset-bytes"],
           }))
           .filter((entry) => entry.histogram.length > 0)
@@ -898,6 +914,12 @@ export default function DashBoard({
       "single_edge_update",
       "single_vertex_write",
       "single_edge_write",
+      "detach_delete_user",
+      "foreach_loop_mutation",
+      "merge_friend_edge_upsert",
+      "merge_user_insert_path",
+      "merge_user_upsert_existing",
+      "remove_user_property_and_label",
       "write",
     ]);
 
@@ -937,89 +959,49 @@ export default function DashBoard({
     };
   }, [validRuns]);
 
-  const parseMemory = (memory: string): number => {
-    if (!memory) return 0;
-
-    // Parse values like "1.37GB", "800MB", "512kb" and normalize to MB.
-    const match = memory.match(/([\d.]+)\s*([a-zA-Z]+)?/);
-    if (!match) return 0;
-
-    const value = parseFloat(match[1]);
-    if (!Number.isFinite(value)) return 0;
-
-    const unit = (match[2] || "").toLowerCase();
-
-    if (unit.startsWith("g")) {
-      // GB -> MB
-      return value * 1024;
-    }
-    if (unit.startsWith("k")) {
-      // KB -> MB
-      return value / 1024;
-    }
-
-    // Treat everything else ("m", "mb", unknown/empty) as MB
-    return value;
-  };
-
-  const formatBytes = (bytes?: number) => {
-    if (!bytes || bytes <= 0) return "";
-    const mib = bytes / (1024 * 1024);
-    if (mib >= 1024) return `${(mib / 1024).toFixed(2)}GB`;
-    return `${mib.toFixed(1)}MB`;
-  };
-
-  const singleMemory = filteredUnrealistic.map(
-    ({ vendor, memory, baseDatasetBytes }) => {
-      const key = (vendor ?? "").toString().trim().toLowerCase();
-
-      // For vendors without a locally-managed process (Memgraph, Neo4j, Postgres, Mongo,
-      // TigerGraph), prefer the "base dataset" on-disk/store-size estimate (bytes) as the bar
-      // value. This normalizes the chart to dataset footprint rather than process RSS, which is
-      // always "0MB" for Postgres/Mongo/TigerGraph since they only run against external endpoints.
-      const usesBaseDatasetEstimate = [
-        "memgraph",
-        "neo4j",
-        "postgres",
-        "postgresql",
-        "mongo",
-        "mongodb",
-        "tigergraph",
-      ].includes(key);
-
-      if (usesBaseDatasetEstimate && baseDatasetBytes && baseDatasetBytes > 0) {
-        return {
-          vendor,
-          memory: baseDatasetBytes / (1024 * 1024),
-        };
-      }
-
-      return {
-        vendor,
-        memory: parseMemory(memory),
-      };
-    }
+  // Canonical RAM from result.memory.peak-bytes only. Never substitute base-dataset-bytes
+  // or legacy ram-usage strings into claimed efficiency bars/ratios.
+  const resolvedMemory: ResolvedMemory[] = useMemo(
+    () =>
+      filteredUnrealistic.map((entry) =>
+        resolveRunMemory(entry.vendor, {
+          memory: entry.measuredMemory,
+          "ram-usage": entry.ramUsage ?? entry.memory,
+          "base-dataset-bytes": entry.baseDatasetBytes,
+          legacyMemory: entry.memory,
+        })
+      ),
+    [filteredUnrealistic]
   );
 
-  const baseDatasetByVendor = filteredUnrealistic.reduce<Record<string, number>>(
-    (acc, cur) => {
-      if (cur.baseDatasetBytes) acc[cur.vendor] = cur.baseDatasetBytes;
-      return acc;
-    },
-    {}
+  const singleMemory = useMemo(
+    () => resolvedMemory.map(toMemoryBarDatum),
+    [resolvedMemory]
   );
 
-  const singleMemoryValues = singleMemory
-    .map((item) => item.memory)
-    .filter((value) => Number.isFinite(value));
-  const maxSingleMemory = singleMemoryValues.length
-    ? Math.max(...singleMemoryValues)
-    : 0;
-  const minSingleMemory = singleMemoryValues.length
-    ? Math.min(...singleMemoryValues)
-    : 0;
-  const singleMemoryRatio =
-    minSingleMemory !== 0 ? Math.round(maxSingleMemory / minSingleMemory) : 0;
+  const memoryFootprints = useMemo(
+    () => footprintEntries(resolvedMemory),
+    [resolvedMemory]
+  );
+  const legacyMemoryNotes = useMemo(
+    () => legacyUnverifiedEntries(resolvedMemory),
+    [resolvedMemory]
+  );
+  const memoryScopeDescription = useMemo(
+    () => describeMemoryMeasurementScope(resolvedMemory),
+    [resolvedMemory]
+  );
+
+  const { maxMiB: maxSingleMemory, minMiB: minSingleMemory, ratio: singleMemoryRatio } =
+    computeComparableMemoryMinMaxRatio(resolvedMemory);
+  const singleMemoryFalkorRatios =
+    computeComparableMemoryAdvantageRatios(resolvedMemory);
+  // Marketing claim only when comparable sources produce a real multi-vendor advantage.
+  const showMemoryRatioClaim = Boolean(
+    (singleMemoryFalkorRatios && singleMemoryFalkorRatios.length > 0) ||
+      singleMemoryRatio > 1
+  );
+
 
   const workloadType = selectedOptions["Workload Type"];
   useEffect(() => {
@@ -1099,11 +1081,6 @@ export default function DashBoard({
     })),
     false
   );
-  const singleMemoryFalkorRatios = computeFalkordbRatios(
-    singleMemory.map(({ vendor, memory }) => ({ vendor, value: memory })),
-    false
-  );
-
   return (
     <SidebarProvider
       className={
@@ -1391,20 +1368,36 @@ export default function DashBoard({
                   MEMORY USAGE
                 </h2>
                 <p className="text-gray-600 text-center font-fira">
-                  (LOWER IS BETTER)
+                  (LOWER IS BETTER — sampled peak RAM)
                 </p>
-                <p className="pt-1 text-lg font-semibold text-center font-fira pb-1">
-                  <span className="text-[#FF66B3] font-bold">
+                <p
+                  className="text-xs text-gray-600 text-center font-fira px-2 pb-1"
+                  data-memory-scope="true"
+                >
+                  {memoryScopeDescription}
+                </p>
+                {showMemoryRatioClaim ? (
+                  <p className="pt-1 text-lg font-semibold text-center font-fira pb-1">
+                    <span className="text-[#FF66B3] font-bold">
+                      {singleMemoryFalkorRatios
+                        ? formatFalkordbComparison(
+                            singleMemoryFalkorRatios,
+                            "less memory than"
+                          )
+                        : singleMemoryRatio
+                          ? `${singleMemoryRatio}x less memory`
+                          : ""}
+                    </span>{" "}
                     {singleMemoryFalkorRatios
-                      ? formatFalkordbComparison(singleMemoryFalkorRatios, "less memory than")
-                      : singleMemoryRatio
-                      ? `${singleMemoryRatio}x`
-                      : ""}
-                  </span>{" "}
-                  {singleMemoryFalkorRatios
-                    ? "— better performance, lower overall costs"
-                    : "Better performance, lower overall costs"}
-                </p>
+                      ? "— better performance, lower overall costs"
+                      : "(same measurement source)"}
+                  </p>
+                ) : (
+                  <p className="pt-1 text-sm text-center font-fira pb-1 text-gray-600">
+                    No RAM efficiency claim — comparable ratios require a positive
+                    measured peak-bytes value with the same source on every selected run.
+                  </p>
+                )}
 
                 {!hideHardware && telemetryBreakdownPerRun.length > 0 && (
                   <div className="w-full pb-2">
@@ -1441,11 +1434,31 @@ export default function DashBoard({
                   </div>
                 )}
 
-                {Object.keys(baseDatasetByVendor).length > 0 && (
-                  <div className="text-sm text-gray-600 text-center font-fira pb-2">
-                    {Object.entries(baseDatasetByVendor).map(([vendor, bytes]) => (
-                      <div key={vendor}>
-                        {vendor} base dataset estimate: {formatBytes(bytes)}
+                {legacyMemoryNotes.length > 0 && (
+                  <div
+                    className="w-full text-xs text-amber-800/90 text-center font-fira pb-2"
+                    data-memory-legacy="true"
+                  >
+                    <p className="font-semibold">Legacy / unverified ram-usage (not used in ratios)</p>
+                    {legacyMemoryNotes.map(({ vendor, ramUsage }) => (
+                      <div key={`legacy-${vendor}`}>
+                        {vendor}: {ramUsage}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {memoryFootprints.length > 0 && (
+                  <div
+                    className="w-full text-sm text-gray-600 text-center font-fira pb-2 border-t border-gray-200/60 pt-2"
+                    data-memory-footprint="true"
+                  >
+                    <p className="font-semibold text-xs uppercase tracking-wide text-gray-500 pb-1">
+                      Dataset / store footprint (not process RAM)
+                    </p>
+                    {memoryFootprints.map(({ vendor, label }) => (
+                      <div key={`footprint-${vendor}`}>
+                        {vendor} base-dataset estimate: {label}
                       </div>
                     ))}
                   </div>
@@ -1457,8 +1470,9 @@ export default function DashBoard({
                       ratio={singleMemoryRatio}
                       maxValue={maxSingleMemory}
                       minValue={minSingleMemory}
-                      unit="MB"
+                      unit=" MiB"
                       getBarColor={getBarColor}
+                      showRatioBadge={showMemoryRatioClaim}
                     />
                   </div>
                 </div>

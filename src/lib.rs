@@ -20,6 +20,7 @@ pub mod error;
 pub mod falkor;
 pub mod memgraph;
 pub mod memgraph_client;
+pub mod memory_metrics;
 pub mod mongo;
 pub mod mongo_client;
 pub mod mongo_queries_repository;
