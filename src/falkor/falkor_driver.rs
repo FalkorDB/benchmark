@@ -1686,4 +1686,10 @@ used_memory_peak:999
         assert!(parse_graph_memory_snapshot(value).is_none());
         assert!(parse_graph_memory_snapshot(Value::Nil).is_none());
     }
+
+    #[test]
+    fn sample_local_redis_server_rss_bytes_handles_sysinfo_result() {
+        // Exercises System::new_all() -> Result path; missing redis-server yields None.
+        let _ = sample_local_redis_server_rss_bytes();
+    }
 }

@@ -292,3 +292,14 @@ async fn execute_i64_query(
         Err(OtherError(format!("No response for query: {}", query)))
     }
 }
+
+#[cfg(test)]
+mod sysinfo_tests {
+    use super::*;
+
+    #[test]
+    fn get_falkor_server_pid_handles_sysinfo_result() {
+        // Exercises System::new_all() -> Result; absence of redis-server is fine.
+        let _ = get_falkor_server_pid();
+    }
+}

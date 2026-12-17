@@ -310,3 +310,13 @@ fn search_in_os_strings(
         }
     })
 }
+
+#[cfg(test)]
+mod sysinfo_tests {
+    use super::*;
+
+    #[test]
+    fn get_memgraph_server_pid_handles_sysinfo_result() {
+        let _ = get_memgraph_server_pid();
+    }
+}

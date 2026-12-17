@@ -322,3 +322,13 @@ fn dir_size_bytes(path: &Path) -> u64 {
 
     total
 }
+
+#[cfg(test)]
+mod sysinfo_tests {
+    use super::*;
+
+    #[test]
+    fn get_neo4j_server_pid_handles_sysinfo_result() {
+        let _ = get_neo4j_server_pid();
+    }
+}
