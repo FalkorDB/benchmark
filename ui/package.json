@@ -22,7 +22,7 @@
     "@radix-ui/react-toggle-group": "^1.1.19",
     "@radix-ui/react-tooltip": "^1.2.16",
     "@shadcn/ui": "^0.0.4",
-    "autoprefixer": "^10.5.4",
+    "autoprefixer": "^10.7.1",
     "chart.js": "^4.6.3",
     "chartjs-plugin-datalabels": "^2.2.0",
     "class-variance-authority": "^0.7.1",
