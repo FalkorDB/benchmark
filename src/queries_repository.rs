@@ -398,8 +398,11 @@ impl UsersQueriesRepository {
                     .build()
             })
 .add_query("single_edge_update", QueryType::Write, |random, _flavour| {
+                // FalkorDB 6.4 cannot seek by relationship ID. Seek the indexed
+                // source user instead, then select at most one outgoing edge.
                 QueryBuilder::new()
-                    .text("MATCH (n:User)-[e:Friend]->(m:User) WITH n, m, e ORDER BY rand() LIMIT 1 SET e.color = $color, e.bench_capacity = coalesce(e.bench_capacity, 1 + ((n.id * 31 + m.id * 17) % 20)) RETURN e")
+                    .text("MATCH (n:User {id: $id})-[e:Friend]->(m:User) WITH n, m, e LIMIT 1 SET e.color = $color, e.bench_capacity = coalesce(e.bench_capacity, 1 + ((n.id * 31 + m.id * 17) % 20)) RETURN e")
+                    .param("id", random.random_vertex())
                     .param("color", random.random_vertex())
                     .build()
             })
@@ -1218,6 +1221,75 @@ mod tests {
 
         let query = generator.generate();
         assert_eq!(query.text, "MATCH (p:Person) RETURN p");
+    }
+
+    #[test]
+    fn single_edge_update_uses_indexed_source_lookup() {
+        use crate::query::QueryParam;
+
+        for flavour in [Flavour::FalkorDB, Flavour::Neo4j, Flavour::Memgraph] {
+            for profile in [
+                QueryCoverageProfile::Baseline,
+                QueryCoverageProfile::ExtendedCore,
+                QueryCoverageProfile::FixtureDependent,
+            ] {
+                for vertices in [1, 2, 1000] {
+                    let repository = UsersQueriesRepository::new(
+                        vertices,
+                        1000,
+                        flavour,
+                        AlgorithmQuerySelection::default(),
+                        profile,
+                    );
+                    let entry = repository
+                        .catalog()
+                        .into_iter()
+                        .find(|entry| entry.name == "single_edge_update")
+                        .expect("edge update remains in the catalog");
+                    assert_eq!(entry.id, 3);
+                    assert_eq!(entry.q_type, QueryType::Write);
+                    let generator = &repository.queries_repository.write_queries[&entry.name];
+
+                    for _ in 0..32 {
+                        let query = generator.generate();
+                        assert!(query.text.starts_with(
+                            "MATCH (n:User {id: $id})-[e:Friend]->(m:User) WITH n, m, e LIMIT 1 SET"
+                        ));
+                        assert!(!query.text.contains("rand()"));
+                        assert!(!query.text.contains("ORDER BY"));
+                        assert!(query.text.contains("SET e.color = $color"));
+                        assert!(query.text.contains(
+                            "e.bench_capacity = coalesce(e.bench_capacity, 1 + ((n.id * 31 + m.id * 17) % 20))"
+                        ));
+                        assert!(query.text.ends_with("RETURN e"));
+                        assert_eq!(query.params.len(), 2);
+                        let source_id = match query.params["id"] {
+                            QueryParam::Integer(id) => id,
+                            ref value => panic!("expected integer user ID, got {value:?}"),
+                        };
+                        assert!((1..=vertices).contains(&source_id));
+                        assert!(matches!(
+                            query.params["color"],
+                            QueryParam::Integer(color) if (1..=vertices).contains(&color)
+                        ));
+
+                        let prepared = PreparedQuery::new(
+                            entry.id,
+                            entry.name.clone(),
+                            entry.q_type,
+                            query,
+                        );
+                        assert!(prepared.cypher.starts_with("CYPHER color = "));
+                        assert!(prepared.cypher.contains(&format!(" id = {source_id} ")));
+                        assert_eq!(prepared.bolt.query, prepared.query.text);
+                        assert!(prepared.bolt.params.contains(&(
+                            "id".to_string(),
+                            QueryParam::Integer(source_id)
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

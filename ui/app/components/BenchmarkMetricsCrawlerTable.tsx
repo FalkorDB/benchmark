@@ -1,4 +1,8 @@
 import { BenchmarkData, Run } from "@/app/types/benchmark";
+import {
+  formatBinaryBytes,
+  resolveRunMemory,
+} from "@/app/lib/memoryDisplay";
 
 type BenchmarkMetricsCrawlerTableProps = {
   data: BenchmarkData | null;
@@ -59,6 +63,8 @@ export default function BenchmarkMetricsCrawlerTable({
             <th>Avg latency (ms)</th>
             <th>CPU usage</th>
             <th>RAM usage</th>
+            <th>Measured RAM peak</th>
+            <th>RAM source</th>
             <th>Errors</th>
             <th>Successful requests</th>
             <th>Read/Write ratio</th>
@@ -68,6 +74,7 @@ export default function BenchmarkMetricsCrawlerTable({
         <tbody>
           {runs.map((run, index) => {
             if (!run?.result) return null;
+            const measured = resolveRunMemory(run.vendor, run.result);
             return (
               <tr key={`${run.vendor}-${run.platform}-${index}`}>
                 <td>{run.vendor}</td>
@@ -81,6 +88,12 @@ export default function BenchmarkMetricsCrawlerTable({
                 <td>{formatNumber(run.result["avg-latency-ms"])}</td>
                 <td>{formatNumber(run.result["cpu-usage"])}</td>
                 <td>{run.result["ram-usage"] ?? ""}</td>
+                <td>
+                  {measured.kind === "measured" && measured.peakBytes
+                    ? formatBinaryBytes(measured.peakBytes)
+                    : "N/A"}
+                </td>
+                <td>{measured.source ?? ""}</td>
                 <td>{formatNumber(run.result.errors)}</td>
                 <td>{formatNumber(run.result["successful-requests"])}</td>
                 <td>{formatNumber(run["read-write-ratio"])}</td>

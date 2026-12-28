@@ -1265,6 +1265,8 @@ async fn run_neo4j(
         }
     }
 
+    let memory_sampler =
+        benchmark::memory_metrics::MemorySampler::start("neo4j", endpoint.as_deref()).await;
     let number_of_queries = queries.len();
     let worker_progress_every = worker_progress_batch_size(number_of_queries);
     // get the graph size
@@ -1359,6 +1361,12 @@ async fn run_neo4j(
         format_number(number_of_queries as u64),
         elapsed
     );
+
+    memory_sampler.finish().await;
+    // Refresh JVM components separately; they are not total process/container RAM.
+    if endpoint.is_some() {
+        client.collect_jvm_memory_metrics().await;
+    }
 
     // Export accurate pXX latency gauges (microseconds)
     {
@@ -1571,8 +1579,6 @@ async fn run_falkor(
     benchmark::FALKOR_REDIS_USED_MEMORY_RSS_PEAK_BYTES.set(0);
     benchmark::FALKOR_CONTAINER_MEMORY_USAGE_PEAK_BYTES.set(0);
     falkor.collect_graph_memory_usage_metrics().await;
-    let (memory_sampler_handle, memory_sampler_shutdown) =
-        falkor.spawn_memory_peak_sampler(std::time::Duration::from_secs(2));
 
     // Before running the workload, ensure the benchmark-critical indexes are present
     // and visible to FalkorDB so we avoid long-running queries due to missing indexes.
@@ -1609,6 +1615,8 @@ async fn run_falkor(
         format_number(relation_count)
     );
 
+    let memory_sampler =
+        benchmark::memory_metrics::MemorySampler::start("falkor", endpoint.as_deref()).await;
     // prepare the mpsc channel
     let (tx, rx) = tokio::sync::mpsc::channel::<Msg<PreparedQuery>>(20 * parallel);
     let rx: Arc<Mutex<Receiver<Msg<PreparedQuery>>>> = Arc::new(Mutex::new(rx));
@@ -1670,9 +1678,8 @@ async fn run_falkor(
         elapsed
     );
 
-    // Stop peak sampler and take a final multi-layer memory snapshot for metrics.prom.
-    let _ = memory_sampler_shutdown.send(());
-    let _ = memory_sampler_handle.await;
+    // Stop the shared sampler before saving metrics; graph/allocator sizes remain diagnostics.
+    memory_sampler.finish().await;
     falkor.collect_graph_memory_usage_metrics().await;
 
     // Export accurate pXX latency gauges (microseconds)
@@ -1775,6 +1782,8 @@ async fn run_multi(
             Arc::new(PerQueryLatency::new(queries_metadata.catalog.clone())?),
         );
     }
+    let memory_sampler =
+        benchmark::memory_metrics::MemorySampler::start("falkor", Some(&endpoint)).await;
     let started_at = SystemTime::now();
     let start = Instant::now();
 
@@ -1827,6 +1836,7 @@ async fn run_multi(
     }
     let (total_queries, total_failures, total_timeouts) = per_query.totals_summary();
 
+    memory_sampler.finish().await;
     write_multi_run_results(
         results_dir,
         Vendor::Falkor,

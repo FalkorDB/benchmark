@@ -291,7 +291,7 @@ async fn report_metrics(sys: std::sync::Arc<std::sync::Mutex<System>>) -> Benchm
 }
 
 fn get_memgraph_server_pid() -> Option<u32> {
-    let system = System::new_all();
+    let system = System::new_all().ok()?;
     let res = system.processes().iter().find(|(_, process)| {
         search_in_os_strings(process.cmd(), "memgraph") || process.name() == "memgraph"
     });
@@ -309,4 +309,14 @@ fn search_in_os_strings(
             false
         }
     })
+}
+
+#[cfg(test)]
+mod sysinfo_tests {
+    use super::*;
+
+    #[test]
+    fn get_memgraph_server_pid_handles_sysinfo_result() {
+        let _ = get_memgraph_server_pid();
+    }
 }

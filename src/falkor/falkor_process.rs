@@ -228,7 +228,7 @@ async fn fill_memory_and_cpu_metrics(sys: Arc<Mutex<System>>) -> BenchmarkResult
 }
 
 fn get_falkor_server_pid() -> Option<u32> {
-    let system = System::new_all();
+    let system = System::new_all().ok()?;
     let res = system.processes().iter().find(|(_, process)| {
         if let Some(name_str) = process.name().to_str() {
             name_str == "redis-server"
@@ -290,5 +290,16 @@ async fn execute_i64_query(
         }
     } else {
         Err(OtherError(format!("No response for query: {}", query)))
+    }
+}
+
+#[cfg(test)]
+mod sysinfo_tests {
+    use super::*;
+
+    #[test]
+    fn get_falkor_server_pid_handles_sysinfo_result() {
+        // Exercises System::new_all() -> Result; absence of redis-server is fine.
+        let _ = get_falkor_server_pid();
     }
 }

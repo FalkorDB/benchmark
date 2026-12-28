@@ -8,6 +8,7 @@ use futures::stream::TryStreamExt;
 use futures::{Stream, StreamExt};
 use histogram::Histogram;
 use neo4rs::{query, BoltList, BoltMap, BoltType, ConfigBuilder, Graph, Row};
+use std::future::Future;
 use std::hint::black_box;
 use std::pin::Pin;
 use std::time::Duration;
@@ -18,6 +19,92 @@ use tracing::{error, info, trace};
 #[derive(Clone)]
 pub struct Neo4jClient {
     graph: Graph,
+    query_timeout: Duration,
+}
+
+fn parse_query_timeout(value: Option<&str>) -> BenchmarkResult<Duration> {
+    let millis = match value {
+        None => 60_000,
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|millis| *millis > 0)
+            .ok_or_else(|| {
+                OtherError("NEO4J_QUERY_TIMEOUT_MS must be a positive integer".into())
+            })?,
+    };
+    Ok(Duration::from_millis(millis))
+}
+
+async fn run_with_timeout<T>(
+    timeout: Duration,
+    operation: impl Future<Output = BenchmarkResult<T>>,
+) -> BenchmarkResult<T> {
+    tokio::time::timeout(timeout, operation)
+        .await
+        .map_err(|_| OtherError("Timeout".into()))?
+}
+
+async fn execute_and_drain<S, T>(
+    timeout: Duration,
+    execute: impl Future<Output = BenchmarkResult<S>>,
+) -> BenchmarkResult<()>
+where
+    S: Stream<Item = BenchmarkResult<T>>,
+{
+    run_with_timeout(timeout, async {
+        let stream = execute.await?;
+        futures::pin_mut!(stream);
+        while let Some(row) = stream.try_next().await? {
+            black_box(row);
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn record_query_result(
+    worker_id: &str,
+    query_name: &str,
+    result: BenchmarkResult<()>,
+) -> BenchmarkResult<()> {
+    OPERATION_COUNTER
+        .with_label_values(&["neo4j", worker_id, "", query_name, "", ""])
+        .inc();
+    let status = match &result {
+        Ok(()) => None,
+        Err(OtherError(message)) if message == "Timeout" => Some("timeout"),
+        Err(_) => Some("error"),
+    };
+    if let Some(status) = status {
+        OPERATION_COUNTER
+            .with_label_values(&["neo4j", worker_id, status, query_name, "", ""])
+            .inc();
+    }
+    result
+}
+
+fn record_store_size(result: BenchmarkResult<u64>) {
+    match result {
+        Ok(bytes) if bytes > 0 => {
+            crate::NEO4J_STORE_SIZE_BYTES.set(bytes.min(i64::MAX as u64) as i64);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            crate::NEO4J_STORE_SIZE_COLLECT_FAILURES_TOTAL.inc();
+            error!("Failed to collect Neo4j store size via JMX: {:?}", e);
+        }
+    }
+}
+
+fn record_jvm_memory(result: BenchmarkResult<(u64, u64)>) {
+    match result {
+        Ok((heap_used, nonheap_used)) => {
+            crate::NEO4J_JVM_HEAP_USED_BYTES.set(heap_used.min(i64::MAX as u64) as i64);
+            crate::NEO4J_JVM_NONHEAP_USED_BYTES.set(nonheap_used.min(i64::MAX as u64) as i64);
+        }
+        Err(e) => error!("Failed to collect Neo4j JVM memory via JMX: {:?}", e),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +132,8 @@ impl Neo4jClient {
         password: String,
         database: Option<String>,
     ) -> BenchmarkResult<Neo4jClient> {
+        let query_timeout =
+            parse_query_timeout(std::env::var("NEO4J_QUERY_TIMEOUT_MS").ok().as_deref())?;
         let config = ConfigBuilder::default()
             .uri(&uri)
             .user(&user)
@@ -59,7 +148,10 @@ impl Neo4jClient {
         let graph = Graph::connect(config.build().map_err(Neo4rsError)?)
             .await
             .map_err(Neo4rsError)?;
-        Ok(Neo4jClient { graph })
+        Ok(Neo4jClient {
+            graph,
+            query_timeout,
+        })
     }
     pub async fn execute_prepared_query<S: AsRef<str>>(
         &mut self,
@@ -74,7 +166,6 @@ impl Neo4jClient {
 
         let worker_id = worker_id.as_ref();
         let q_name = q_name.as_str();
-        let timeout = Duration::from_secs(60);
         let offset = msg.compute_offset_ms();
 
         NEO4J_MSG_DEADLINE_OFFSET_GAUGE.set(offset);
@@ -86,10 +177,6 @@ impl Neo4jClient {
         let bolt_query = bolt.query.as_str();
         let bolt_params = bolt.clone().params;
 
-        let neo4j_result = self
-            .graph
-            .execute(neo4rs::query(bolt_query).params(bolt_params));
-
         if let Some(delay) = simulate {
             if *delay > 0 {
                 let delay: u64 = *delay as u64;
@@ -98,31 +185,23 @@ impl Neo4jClient {
             return Ok(());
         }
 
-        let neo4j_result = tokio::time::timeout(timeout, neo4j_result).await;
-        OPERATION_COUNTER
-            .with_label_values(&["neo4j", worker_id, "", q_name, "", ""])
-            .inc();
-        match neo4j_result {
-            Ok(Ok(mut stream)) => {
-                while let Ok(Some(row)) = stream.next().await {
-                    trace!("Row: {:?}", row);
-                    black_box(row);
-                }
-            }
-            Ok(Err(e)) => {
-                OPERATION_COUNTER
-                    .with_label_values(&["neo4j", worker_id, "error", q_name, "", ""])
-                    .inc();
-                return Err(Neo4rsError(e));
-            }
-            Err(_) => {
-                OPERATION_COUNTER
-                    .with_label_values(&["neo4j", worker_id, "timeout", q_name, "", ""])
-                    .inc();
-                return Err(OtherError("Timeout".to_string()));
-            }
-        }
-        Ok(())
+        // One deadline includes connection acquisition, RUN and the entire result stream.
+        let neo4j_result = execute_and_drain(self.query_timeout, async {
+            let stream = self
+                .graph
+                .execute(neo4rs::query(bolt_query).params(bolt_params))
+                .await
+                .map_err(Neo4rsError)?;
+            Ok(futures::stream::try_unfold(
+                stream,
+                |mut stream| async move {
+                    let row = stream.next().await.map_err(Neo4rsError)?;
+                    Ok(row.map(|row| (row, stream)))
+                },
+            ))
+        })
+        .await;
+        record_query_result(worker_id, q_name, neo4j_result)
     }
 
     /// Best-effort: estimate Neo4j store size (data + schema/native indexes) via JMX exposed through Cypher.
@@ -130,43 +209,24 @@ impl Neo4jClient {
     /// This works for external endpoints (where we can't inspect the filesystem), but requires the
     /// `dbms.queryJmx` procedure to be allowed for the authenticated user.
     pub async fn collect_store_size_metrics(&self) {
-        match self.store_size_bytes_via_jmx().await {
-            Ok(bytes) if bytes > 0 => {
-                crate::NEO4J_STORE_SIZE_BYTES.set(bytes.min(i64::MAX as u64) as i64);
-            }
-            Ok(_) => {
-                // Keep whatever value we already had (e.g. filesystem fallback for local runs).
-            }
-            Err(e) => {
-                // Keep whatever value we already had (e.g. filesystem fallback for local runs),
-                // but make the failure visible.
-                crate::NEO4J_STORE_SIZE_COLLECT_FAILURES_TOTAL.inc();
-                error!("Failed to collect Neo4j store size via JMX: {:?}", e);
-            }
-        }
+        // Preserve a previous filesystem/JMX reading if this collection is unavailable.
+        record_store_size(
+            run_with_timeout(Duration::from_secs(10), self.store_size_bytes_via_jmx()).await,
+        );
     }
 
-    /// Best-effort: collect JVM memory usage via JMX exposed through Cypher.
+    /// Best-effort: collect JVM heap/non-heap used bytes via JMX exposed through Cypher.
     ///
-    /// On external endpoints, this can be used as a proxy for "process" memory when RSS isn't accessible.
-    /// If successful, this also updates `neo4j_memory_usage` (bytes) to heap+nonheap used.
+    /// These are JVM component gauges only. Heap + non-heap excludes page cache and native RSS,
+    /// so they must never be written to `neo4j_memory_usage` as a stand-in for process/container RAM.
     pub async fn collect_jvm_memory_metrics(&self) {
-        match self.jvm_memory_used_bytes_via_jmx().await {
-            Ok((heap_used, nonheap_used)) => {
-                crate::NEO4J_JVM_HEAP_USED_BYTES.set(heap_used.min(i64::MAX as u64) as i64);
-                crate::NEO4J_JVM_NONHEAP_USED_BYTES.set(nonheap_used.min(i64::MAX as u64) as i64);
-
-                let total = heap_used.saturating_add(nonheap_used);
-                if total > 0 {
-                    // For external endpoints we otherwise don't have a value for neo4j_memory_usage.
-                    crate::NEO4J_MEM_USAGE_GAUGE.set(total.min(i64::MAX as u64) as i64);
-                }
-            }
-            Err(e) => {
-                // Not fatal; just means JMX is blocked / not available.
-                error!("Failed to collect Neo4j JVM memory via JMX: {:?}", e);
-            }
-        }
+        record_jvm_memory(
+            run_with_timeout(
+                Duration::from_secs(10),
+                self.jvm_memory_used_bytes_via_jmx(),
+            )
+            .await,
+        );
     }
 
     pub async fn detect_algorithm_capabilities(
@@ -249,7 +309,9 @@ LIMIT 1
 "#;
         let mut result = self.graph.execute(query(q)).await.map_err(Neo4rsError)?;
         if let Some(row) = result.next().await.map_err(Neo4rsError)? {
-            let name = row.get::<String>("name").unwrap_or_else(|_| "Neo4j".to_string());
+            let name = row
+                .get::<String>("name")
+                .unwrap_or_else(|_| "Neo4j".to_string());
             let version = row.get::<String>("version").unwrap_or_default();
             if !version.trim().is_empty() {
                 return Ok(Some(format!("{} {}", name, version)));
@@ -617,26 +679,37 @@ RETURN graphName
 
     async fn jvm_memory_used_bytes_via_jmx(&self) -> BenchmarkResult<(u64, u64)> {
         // `attributes` is a map: attributeName -> { description, value }.
-        // For HeapMemoryUsage / NonHeapMemoryUsage, the `value` itself is a nested map that includes `used`.
+        // Return the full MemoryUsage `value` maps and parse `used` in Rust so we can support both:
+        // - Neo4j 2026.11+: value.properties.used
+        // - older shapes: value.used directly on the composite
         let q = r#"
 CALL dbms.queryJmx('java.lang:type=Memory') YIELD attributes
 RETURN
-  attributes['HeapMemoryUsage']['value']['used'] AS heap_used,
-  attributes['NonHeapMemoryUsage']['value']['used'] AS nonheap_used
+  attributes['HeapMemoryUsage']['value'] AS heap_usage,
+  attributes['NonHeapMemoryUsage']['value'] AS nonheap_usage
 "#;
 
-        let mut result = self.graph.execute(query(q)).await?;
-        if let Ok(Some(row)) = result.next().await {
-            let heap_used: u64 = row
-                .get::<u64>("heap_used")
-                .or_else(|_| row.get::<i64>("heap_used").map(|v| v.max(0) as u64))?;
-            let nonheap_used: u64 = row
-                .get::<u64>("nonheap_used")
-                .or_else(|_| row.get::<i64>("nonheap_used").map(|v| v.max(0) as u64))?;
-            return Ok((heap_used, nonheap_used));
-        }
+        let mut result = self.graph.execute(query(q)).await.map_err(Neo4rsError)?;
+        let row = match result.next().await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return Err(OtherError(
+                    "Neo4j JMX Memory query returned no rows".to_string(),
+                ));
+            }
+            Err(e) => return Err(Neo4rsError(e)),
+        };
 
-        Ok((0, 0))
+        let heap_usage = row
+            .get::<BoltType>("heap_usage")
+            .map_err(|e| OtherError(format!("missing heap_usage from JMX Memory query: {e}")))?;
+        let nonheap_usage = row
+            .get::<BoltType>("nonheap_usage")
+            .map_err(|e| OtherError(format!("missing nonheap_usage from JMX Memory query: {e}")))?;
+
+        let heap_used = jmx_memory_usage_used_bytes(&heap_usage, "HeapMemoryUsage")?;
+        let nonheap_used = jmx_memory_usage_used_bytes(&nonheap_usage, "NonHeapMemoryUsage")?;
+        Ok((heap_used, nonheap_used))
     }
 
     async fn store_size_bytes_via_jmx(&self) -> BenchmarkResult<u64> {
@@ -820,6 +893,67 @@ RETURN k AS name, attributes[k]['value'] AS value\n"
         }
         Ok(())
     }
+}
+
+/// Extract a non-negative byte count from a Bolt value.
+///
+/// Zero is valid. Null, missing (caller), negative integers, and non-integer types are rejected.
+fn jmx_non_negative_bytes(
+    value: &BoltType,
+    label: &str,
+) -> BenchmarkResult<u64> {
+    match value {
+        BoltType::Integer(i) if i.value >= 0 => Ok(i.value as u64),
+        BoltType::Integer(i) => Err(OtherError(format!("JMX {label} is negative: {}", i.value))),
+        BoltType::Null(_) => Err(OtherError(format!("JMX {label} is null"))),
+        other => Err(OtherError(format!(
+            "JMX {label} has unsupported type: {other:?}"
+        ))),
+    }
+}
+
+/// Parse `used` bytes from a JMX `MemoryUsage` composite value.
+///
+/// Supported shapes:
+/// - Nested (Neo4j 2026.11+ / observed live): `{description, properties:{init,committed,used,max}}`
+/// - Legacy direct: `{init,committed,used,max}` or `{description, used, ...}` with `used` on the value map
+///
+/// Prefers `properties.used` when a `properties` map is present; otherwise falls back to direct `used`.
+fn jmx_memory_usage_used_bytes(
+    value: &BoltType,
+    attr_name: &str,
+) -> BenchmarkResult<u64> {
+    let BoltType::Map(map) = value else {
+        return Err(OtherError(format!(
+            "JMX {attr_name} value is not a map: {value:?}"
+        )));
+    };
+
+    if let Some(props_val) = map.value.get("properties") {
+        match props_val {
+            BoltType::Map(props) => {
+                let used = props.value.get("used").ok_or_else(|| {
+                    OtherError(format!("JMX {attr_name} properties map is missing used"))
+                })?;
+                return jmx_non_negative_bytes(used, &format!("{attr_name}.properties.used"));
+            }
+            BoltType::Null(_) => {
+                return Err(OtherError(format!("JMX {attr_name} properties is null")));
+            }
+            other => {
+                return Err(OtherError(format!(
+                    "JMX {attr_name} properties is not a map: {other:?}"
+                )));
+            }
+        }
+    }
+
+    let used = map.value.get("used").ok_or_else(|| {
+        OtherError(format!(
+            "JMX {attr_name} value is missing used (no properties map and no direct used)"
+        ))
+    })?;
+    jmx_non_negative_bytes(used, &format!("{attr_name}.used"))
 }
 
 /// Parse a Cypher property map string like "{id: 1, age: 20, gender: \"male\", completion_percentage: 75}"
@@ -1196,5 +1330,290 @@ impl Neo4jClient {
         );
 
         Ok(total_processed)
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn query_outcomes_increment_attempts_and_only_the_correct_failure_counter() {
+        for (name, outcome, expected_error, expected_timeout) in [
+            ("test-count-success", Ok(()), 0, 0),
+            (
+                "test-count-stream-error",
+                Err(OtherError("stream failed".into())),
+                1,
+                0,
+            ),
+            (
+                "test-count-timeout",
+                Err(OtherError("Timeout".into())),
+                0,
+                1,
+            ),
+        ] {
+            let counter = |status| {
+                OPERATION_COUNTER
+                    .with_label_values(&["neo4j", "test-outcomes", status, name, "", ""])
+                    .get()
+            };
+            let attempts_before = counter("");
+            let errors_before = counter("error");
+            let timeouts_before = counter("timeout");
+            let result = record_query_result("test-outcomes", name, outcome);
+            assert_eq!(counter("") - attempts_before, 1.0);
+            assert_eq!(counter("error") - errors_before, expected_error as f64);
+            assert_eq!(
+                counter("timeout") - timeouts_before,
+                expected_timeout as f64
+            );
+            assert_eq!(result.is_ok(), expected_error + expected_timeout == 0);
+            if expected_timeout == 1 {
+                assert!(matches!(result, Err(OtherError(message)) if message == "Timeout"));
+            }
+        }
+    }
+
+    #[test]
+    fn query_timeout_configuration_is_positive_and_defaults_to_sixty_seconds() {
+        assert_eq!(parse_query_timeout(None).unwrap(), Duration::from_secs(60));
+        assert_eq!(
+            parse_query_timeout(Some("20000")).unwrap(),
+            Duration::from_secs(20)
+        );
+        for invalid in ["0", "-1", "", "invalid", "1.5", "18446744073709551616"] {
+            assert!(parse_query_timeout(Some(invalid)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_stream_is_fully_consumed() {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let stream = futures::stream::iter([Ok(1), Ok(2), Ok(3)]).inspect(|_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        execute_and_drain(Duration::from_secs(1), async { Ok(stream) })
+            .await
+            .unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn stream_errors_after_a_row_are_not_swallowed() {
+        let stream = futures::stream::iter([Ok(1), Err(OtherError("stream failed".into()))]);
+        let error = execute_and_drain(Duration::from_secs(1), async { Ok(stream) })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OtherError(message) if message == "stream failed"));
+    }
+
+    #[tokio::test]
+    async fn timeout_covers_pending_result_rows_after_successful_execution() {
+        let stream = futures::stream::iter([Ok(1)]).chain(futures::stream::pending());
+        let error = execute_and_drain(Duration::from_millis(10), async { Ok(stream) })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OtherError(message) if message == "Timeout"));
+    }
+
+    #[tokio::test]
+    async fn timeout_covers_query_execution_before_stream_creation() {
+        let error = execute_and_drain(Duration::from_millis(10), async {
+            std::future::pending::<()>().await;
+            Ok(futures::stream::empty::<BenchmarkResult<u8>>())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, OtherError(message) if message == "Timeout"));
+    }
+
+    #[tokio::test]
+    async fn execution_errors_are_preserved() {
+        let error = execute_and_drain(Duration::from_secs(1), async {
+            Err::<futures::stream::Empty<BenchmarkResult<u8>>, _>(OtherError(
+                "execute failed".into(),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, OtherError(message) if message == "execute failed"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_optional_collection_does_not_block_finalization() {
+        let error = run_with_timeout(
+            Duration::from_millis(10),
+            std::future::pending::<BenchmarkResult<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, OtherError(message) if message == "Timeout"));
+    }
+}
+
+#[cfg(test)]
+mod jmx_memory_usage_tests {
+    use super::*;
+    use neo4rs::BoltNull;
+
+    #[test]
+    fn publishes_components_without_substituting_total_ram_and_preserves_failed_readings() {
+        let total_ram_before = crate::NEO4J_MEM_USAGE_GAUGE.get();
+        record_jvm_memory(Ok((123, 456)));
+        assert_eq!(crate::NEO4J_JVM_HEAP_USED_BYTES.get(), 123);
+        assert_eq!(crate::NEO4J_JVM_NONHEAP_USED_BYTES.get(), 456);
+        record_jvm_memory(Err(OtherError("Timeout".into())));
+        assert_eq!(crate::NEO4J_JVM_HEAP_USED_BYTES.get(), 123);
+        assert_eq!(crate::NEO4J_JVM_NONHEAP_USED_BYTES.get(), 456);
+        record_jvm_memory(Ok((0, u64::MAX)));
+        assert_eq!(crate::NEO4J_JVM_HEAP_USED_BYTES.get(), 0);
+        assert_eq!(crate::NEO4J_JVM_NONHEAP_USED_BYTES.get(), i64::MAX);
+        assert_eq!(crate::NEO4J_MEM_USAGE_GAUGE.get(), total_ram_before);
+    }
+
+    #[test]
+    fn store_readings_preserve_fallback_and_track_collection_failures() {
+        let failures = crate::NEO4J_STORE_SIZE_COLLECT_FAILURES_TOTAL.get();
+        record_store_size(Ok(789));
+        assert_eq!(crate::NEO4J_STORE_SIZE_BYTES.get(), 789);
+        record_store_size(Ok(0));
+        assert_eq!(crate::NEO4J_STORE_SIZE_BYTES.get(), 789);
+        record_store_size(Err(OtherError("restricted".into())));
+        assert_eq!(crate::NEO4J_STORE_SIZE_BYTES.get(), 789);
+        assert_eq!(
+            crate::NEO4J_STORE_SIZE_COLLECT_FAILURES_TOTAL.get(),
+            failures + 1
+        );
+        record_store_size(Ok(u64::MAX));
+        assert_eq!(crate::NEO4J_STORE_SIZE_BYTES.get(), i64::MAX);
+    }
+
+    fn map_from(pairs: &[(&str, BoltType)]) -> BoltMap {
+        let mut map = BoltMap::new();
+        for (k, v) in pairs {
+            map.put((*k).into(), v.clone());
+        }
+        map
+    }
+
+    fn int(v: i64) -> BoltType {
+        v.into()
+    }
+
+    /// Observed Neo4j 2026.11.0 shape:
+    /// HeapMemoryUsage={description:'HeapMemoryUsage',
+    ///   value:{description:'java.lang.management.MemoryUsage',
+    ///          properties:{init,committed,used,max}}}
+    fn nested_memory_usage(used: i64) -> BoltType {
+        let properties = map_from(&[
+            ("init", int(2_147_483_648)),
+            ("committed", int(2_147_483_648)),
+            ("used", int(used)),
+            ("max", int(2_147_483_648)),
+        ]);
+        BoltType::Map(map_from(&[
+            ("description", "java.lang.management.MemoryUsage".into()),
+            ("properties", BoltType::Map(properties)),
+        ]))
+    }
+
+    fn legacy_direct_memory_usage(used: i64) -> BoltType {
+        BoltType::Map(map_from(&[
+            ("init", int(1_073_741_824)),
+            ("committed", int(1_073_741_824)),
+            ("used", int(used)),
+            ("max", int(1_073_741_824)),
+        ]))
+    }
+
+    #[test]
+    fn parses_nested_properties_used_neo4j_2026_11() {
+        let value = nested_memory_usage(180_070_176);
+        let used = jmx_memory_usage_used_bytes(&value, "HeapMemoryUsage").unwrap();
+        assert_eq!(used, 180_070_176);
+    }
+
+    #[test]
+    fn parses_legacy_direct_value_used() {
+        let value = legacy_direct_memory_usage(42_000_000);
+        let used = jmx_memory_usage_used_bytes(&value, "NonHeapMemoryUsage").unwrap();
+        assert_eq!(used, 42_000_000);
+    }
+
+    #[test]
+    fn preserves_zero_as_valid() {
+        let nested = nested_memory_usage(0);
+        assert_eq!(
+            jmx_memory_usage_used_bytes(&nested, "HeapMemoryUsage").unwrap(),
+            0
+        );
+        let legacy = legacy_direct_memory_usage(0);
+        assert_eq!(
+            jmx_memory_usage_used_bytes(&legacy, "HeapMemoryUsage").unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn prefers_properties_used_when_both_present() {
+        let properties = map_from(&[("used", int(111))]);
+        let value = BoltType::Map(map_from(&[
+            ("used", int(999)),
+            ("properties", BoltType::Map(properties)),
+        ]));
+        assert_eq!(
+            jmx_memory_usage_used_bytes(&value, "HeapMemoryUsage").unwrap(),
+            111
+        );
+    }
+
+    #[test]
+    fn rejects_null_used() {
+        let properties = map_from(&[("used", BoltType::Null(BoltNull))]);
+        let value = BoltType::Map(map_from(&[("properties", BoltType::Map(properties))]));
+        let err = jmx_memory_usage_used_bytes(&value, "HeapMemoryUsage").unwrap_err();
+        assert!(err.to_string().contains("null"), "{err}");
+    }
+
+    #[test]
+    fn rejects_missing_used() {
+        let properties = map_from(&[("init", int(1))]);
+        let nested = BoltType::Map(map_from(&[("properties", BoltType::Map(properties))]));
+        assert!(jmx_memory_usage_used_bytes(&nested, "HeapMemoryUsage").is_err());
+
+        let legacy = BoltType::Map(map_from(&[("init", int(1))]));
+        assert!(jmx_memory_usage_used_bytes(&legacy, "HeapMemoryUsage").is_err());
+    }
+
+    #[test]
+    fn rejects_negative_used() {
+        let err =
+            jmx_memory_usage_used_bytes(&nested_memory_usage(-1), "HeapMemoryUsage").unwrap_err();
+        assert!(err.to_string().contains("negative"), "{err}");
+    }
+
+    #[test]
+    fn rejects_wrong_types() {
+        let string_used = BoltType::Map(map_from(&[("used", "not-a-number".into())]));
+        assert!(jmx_memory_usage_used_bytes(&string_used, "HeapMemoryUsage").is_err());
+
+        let not_a_map = int(123);
+        assert!(jmx_memory_usage_used_bytes(&not_a_map, "HeapMemoryUsage").is_err());
+
+        let null_props = BoltType::Map(map_from(&[("properties", BoltType::Null(BoltNull))]));
+        assert!(jmx_memory_usage_used_bytes(&null_props, "HeapMemoryUsage").is_err());
+        let non_map_props = BoltType::Map(map_from(&[("properties", int(1))]));
+        assert!(jmx_memory_usage_used_bytes(&non_map_props, "HeapMemoryUsage").is_err());
+    }
+
+    #[test]
+    fn non_negative_bytes_helpers() {
+        assert_eq!(jmx_non_negative_bytes(&int(0), "x").unwrap(), 0);
+        assert_eq!(jmx_non_negative_bytes(&int(7), "x").unwrap(), 7);
+        assert!(jmx_non_negative_bytes(&int(-3), "x").is_err());
+        assert!(jmx_non_negative_bytes(&BoltType::Null(BoltNull), "x").is_err());
+        assert!(jmx_non_negative_bytes(&"bad".into(), "x").is_err());
     }
 }

@@ -1,5 +1,6 @@
 use benchmark::error::BenchmarkError::OtherError;
 use benchmark::error::BenchmarkResult;
+use benchmark::memory_metrics::{MemoryMeasurement, MemorySource, SAMPLE_INTERVAL_MS};
 use benchmark::scenario::{Name, Size, Spec, Vendor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,6 +94,8 @@ struct UiResult {
     cpu_usage: f64,
     #[serde(rename = "ram-usage")]
     ram_usage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory: Option<MemoryMeasurement>,
     // Memgraph-only today: base dataset memory estimate from formula
     // StorageRAMUsage = NumberOfVertices×212B + NumberOfEdges×162B
     #[serde(rename = "base-dataset-bytes", skip_serializing_if = "Option::is_none")]
@@ -761,6 +764,7 @@ fn build_ui_run_custom(v: &CustomRunArtifacts) -> BenchmarkResult<UiRun> {
     };
 
     let (cpu_usage, ram_usage) = metrics.vendor_cpu_mem(v.vendor);
+    let memory = metrics.memory_measurement(v.vendor);
 
     let base_dataset_bytes = match v.vendor {
         Vendor::Memgraph => {
@@ -847,6 +851,7 @@ fn build_ui_run_custom(v: &CustomRunArtifacts) -> BenchmarkResult<UiRun> {
             elapsed_ms: v.meta.elapsed_ms as u64,
             cpu_usage,
             ram_usage,
+            memory,
             base_dataset_bytes,
             errors: error_hist.count.round().max(0.0) as u64,
             successful_requests: success_hist.count.round().max(0.0) as u64,
@@ -1408,6 +1413,39 @@ impl MetricsIndex {
         UiOpsBreakdown { by_query, by_spawn }
     }
 
+    fn memory_measurement(&self, vendor: Vendor) -> Option<MemoryMeasurement> {
+        let vendor = vendor.to_string();
+        for source in [MemorySource::ContainerWorkingSet, MemorySource::ProcessRss] {
+            let value = |name: &str| {
+                self.samples.get(name)?.iter().find_map(|(labels, value)| {
+                    (labels.get("vendor") == Some(&vendor)
+                        && labels.get("source").map(String::as_str) == Some(source.label())
+                        && value.is_finite()
+                        && *value > 0.0
+                        && *value < u64::MAX as f64)
+                        .then_some(*value as u64)
+                })
+            };
+            let measurement = (
+                value("benchmark_memory_usage_bytes"),
+                value("benchmark_memory_peak_bytes"),
+                value("benchmark_memory_samples"),
+            );
+            if let (Some(current_bytes), Some(peak_bytes), Some(samples)) = measurement {
+                if peak_bytes >= current_bytes {
+                    return Some(MemoryMeasurement {
+                        source,
+                        current_bytes,
+                        peak_bytes,
+                        samples,
+                        sample_interval_ms: SAMPLE_INTERVAL_MS,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     fn vendor_cpu_mem(
         &self,
         vendor: Vendor,
@@ -1424,33 +1462,17 @@ impl MetricsIndex {
 
         // Prefer query-interface memory metrics when present.
         let mem_str = match vendor {
-            Vendor::Falkor => {
-                // Prefer actual utilization when multi-layer capture is present:
-                // container cgroup peak > redis RSS peak > redis RSS > graph logical MB > process RSS.
-                if let Some(bytes) = self
-                    .get_single_value("falkordb_container_memory_usage_peak_bytes")
-                    .or_else(|| self.get_single_value("falkordb_container_memory_usage_bytes"))
-                {
-                    if bytes > 0.0 {
-                        return (cpu, format_mem_from_bytes(bytes));
+            Vendor::Falkor | Vendor::Neo4j => self
+                .memory_measurement(vendor)
+                .map(|memory| {
+                    let mib = memory.peak_bytes as f64 / (1024.0 * 1024.0);
+                    if mib >= 1024.0 {
+                        format!("{:.2}GiB", mib / 1024.0)
+                    } else {
+                        format!("{mib:.1}MiB")
                     }
-                }
-                if let Some(bytes) = self
-                    .get_single_value("falkordb_redis_used_memory_rss_peak_bytes")
-                    .or_else(|| self.get_single_value("falkordb_redis_used_memory_rss_bytes"))
-                {
-                    if bytes > 0.0 {
-                        return (cpu, format_mem_from_bytes(bytes));
-                    }
-                }
-                if let Some(mb) = self.get_single_value("falkordb_graph_memory_usage_mb") {
-                    if mb > 0.0 {
-                        return (cpu, format_mem_from_mb(mb));
-                    }
-                }
-                let mem_kib = self.get_single_value("falkor_memory_usage").unwrap_or(0.0);
-                format_mem_from_kib(mem_kib)
-            }
+                })
+                .unwrap_or_else(|| "N/A".to_string()),
             Vendor::Memgraph => {
                 // `SHOW STORAGE INFO` reports bytes.
                 let bytes = self
@@ -1468,11 +1490,6 @@ impl MetricsIndex {
                         .unwrap_or(0.0);
                     format_mem_from_kib(mem_kib)
                 }
-            }
-            Vendor::Neo4j => {
-                // No query-interface metric wired yet; use process RSS (sysinfo, KiB)
-                let mem_kib = self.get_single_value("neo4j_memory_usage").unwrap_or(0.0);
-                format_mem_from_kib(mem_kib)
             }
             // No local process management for Postgres/Mongo/TigerGraph (always an external endpoint).
             Vendor::Postgres => "0MB".to_string(),
@@ -1540,14 +1557,6 @@ fn format_mem_from_bytes(bytes: f64) -> String {
 
     let mib = bytes / (1024.0 * 1024.0);
     format_mem_from_mib(mib)
-}
-
-fn format_mem_from_mb(mb: f64) -> String {
-    if !mb.is_finite() || mb <= 0.0 {
-        return "0MB".to_string();
-    }
-
-    format_mem_from_mib(mb)
 }
 
 fn format_mem_from_mib(mib: f64) -> String {
@@ -1645,44 +1654,80 @@ mod memory_format_tests {
         assert_eq!(format_mem_from_kib(1024.0), "1.0MB");
         assert_eq!(format_mem_from_bytes(1024.0 * 1024.0 * 2.0), "2.0MB");
         assert_eq!(format_mem_from_bytes(1024.0 * 1024.0 * 1024.0 * 2.0), "2.00GB");
-        assert_eq!(format_mem_from_mb(12.5), "12.5MB");
-        assert_eq!(format_mem_from_mb(2048.0), "2.00GB");
         assert_eq!(format_mem_from_mib(f64::NAN), "0MB");
     }
 
     #[test]
-    fn falkor_vendor_cpu_mem_prefers_container_peak() {
-        let text = "\
-falkor_cpu_usage 12.5
-falkor_memory_usage 999999
-falkordb_graph_memory_usage_mb 50
-falkordb_redis_used_memory_rss_bytes 1048576
-falkordb_container_memory_usage_peak_bytes 2097152
-";
-        let idx = MetricsIndex::from_prometheus_text(text).unwrap();
-        let (cpu, mem) = idx.vendor_cpu_mem(Vendor::Falkor);
-        assert!((cpu - 12.5).abs() < f64::EPSILON);
-        assert_eq!(mem, "2.0MB");
+    fn both_engines_use_the_same_byte_valued_sampled_peak() {
+        for vendor in [Vendor::Falkor, Vendor::Neo4j] {
+            let text = format!(
+                "{vendor}_cpu_usage 12.5\n\
+benchmark_memory_usage_bytes{{vendor=\"{vendor}\",source=\"container-working-set\"}} 1048576\n\
+benchmark_memory_peak_bytes{{vendor=\"{vendor}\",source=\"container-working-set\"}} 2097152\n\
+benchmark_memory_samples{{vendor=\"{vendor}\",source=\"container-working-set\"}} 3\n"
+            );
+            let idx = MetricsIndex::from_prometheus_text(&text).unwrap();
+            let (cpu, mem) = idx.vendor_cpu_mem(vendor);
+            assert_eq!(cpu, 12.5);
+            assert_eq!(mem, "2.0MiB");
+            let m = idx.memory_measurement(vendor).unwrap();
+            assert_eq!(m.source, MemorySource::ContainerWorkingSet);
+            assert_eq!((m.current_bytes, m.peak_bytes, m.samples), (1048576, 2097152, 3));
+            let json = serde_json::to_value(m).unwrap();
+            assert_eq!(json["sample-interval-ms"], 2000);
+        }
     }
 
     #[test]
-    fn falkor_vendor_cpu_mem_falls_back_to_redis_then_graph() {
-        let redis_only = "\
-falkor_cpu_usage 1
+    fn legacy_or_component_memory_cannot_be_mistaken_for_canonical_ram() {
+        let legacy = "\
 falkordb_redis_used_memory_rss_peak_bytes 1048576
 falkor_memory_usage 4096
-";
-        let idx = MetricsIndex::from_prometheus_text(redis_only).unwrap();
-        let (_, mem) = idx.vendor_cpu_mem(Vendor::Falkor);
-        assert_eq!(mem, "1.0MB");
-
-        let graph_only = "\
-falkor_cpu_usage 1
 falkordb_graph_memory_usage_mb 3.5
-falkor_memory_usage 4096
+falkordb_container_memory_usage_peak_bytes 2097152
+neo4j_memory_usage 1073741824
+neo4j_jvm_heap_used_bytes 1073741824
+neo4j_jvm_nonheap_used_bytes 1048576
+neo4j_base_dataset_estimate_bytes 88715412
 ";
-        let idx = MetricsIndex::from_prometheus_text(graph_only).unwrap();
-        let (_, mem) = idx.vendor_cpu_mem(Vendor::Falkor);
-        assert_eq!(mem, "3.5MB");
+        let idx = MetricsIndex::from_prometheus_text(legacy).unwrap();
+        for vendor in [Vendor::Falkor, Vendor::Neo4j] {
+            assert!(idx.memory_measurement(vendor).is_none());
+            assert_eq!(idx.vendor_cpu_mem(vendor).1, "N/A");
+        }
+    }
+
+    #[test]
+    fn native_process_source_is_preserved_without_kib_conversion() {
+        let text = "\
+benchmark_memory_usage_bytes{vendor=\"neo4j\",source=\"process-rss\"} 1073741824
+benchmark_memory_peak_bytes{vendor=\"neo4j\",source=\"process-rss\"} 2147483648
+benchmark_memory_samples{vendor=\"neo4j\",source=\"process-rss\"} 2
+";
+        let idx = MetricsIndex::from_prometheus_text(text).unwrap();
+        assert_eq!(idx.vendor_cpu_mem(Vendor::Neo4j).1, "2.00GiB");
+        assert_eq!(idx.memory_measurement(Vendor::Neo4j).unwrap().source, MemorySource::ProcessRss);
+        assert!(idx.memory_measurement(Vendor::Falkor).is_none());
+    }
+
+    #[test]
+    fn incomplete_or_invalid_measurements_are_unavailable() {
+        for (current, peak, samples) in [
+            ("0", "100", "1"), ("100", "0", "1"), ("100", "100", "0"),
+            ("200", "100", "1"), ("NaN", "100", "1"), ("100", "+Inf", "1"),
+            ("-1", "100", "1"),
+        ] {
+            let text = format!(
+                "benchmark_memory_usage_bytes{{vendor=\"neo4j\",source=\"container-working-set\"}} {current}\n\
+benchmark_memory_peak_bytes{{vendor=\"neo4j\",source=\"container-working-set\"}} {peak}\n\
+benchmark_memory_samples{{vendor=\"neo4j\",source=\"container-working-set\"}} {samples}\n"
+            );
+            let idx = MetricsIndex::from_prometheus_text(&text).unwrap();
+            assert!(idx.memory_measurement(Vendor::Neo4j).is_none());
+        }
+        let missing = MetricsIndex::from_prometheus_text(
+            "benchmark_memory_peak_bytes{vendor=\"neo4j\",source=\"container-working-set\"} 100\n"
+        ).unwrap();
+        assert!(missing.memory_measurement(Vendor::Neo4j).is_none());
     }
 }
