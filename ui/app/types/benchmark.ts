@@ -30,6 +30,20 @@ export interface TelemetryBreakdown {
   "report-ms": number;
 }
 
+/**
+ * Optional canonical RAM sample from the benchmark aggregator.
+ * peak-bytes is the only value suitable for RAM bar charts / efficiency claims.
+ * source is typically "container-working-set" or "process-rss".
+ */
+export interface MeasuredMemory {
+  source: string;
+  "current-bytes": number;
+  "peak-bytes": number;
+  samples: number;
+  /** Usually 2000 (periodic sampler interval). */
+  "sample-interval-ms": number;
+}
+
 export interface Result {
   "deadline-offset": string;
   "actual-messages-per-second": number;
@@ -38,7 +52,17 @@ export interface Result {
   "latency-histogram"?: LatencyHistogram;
   "elapsed-ms"?: number;
   "cpu-usage": number;
+  /**
+   * Legacy / display string. "N/A" when canonical memory is unavailable.
+   * Must not be used for comparable RAM efficiency ratios when untyped/historical.
+   */
   "ram-usage": string;
+  /**
+   * Measured process/container RAM (preferred). When present, dashboard RAM charts
+   * use peak-bytes + source; never substitute base-dataset-bytes for this.
+   */
+  memory?: MeasuredMemory;
+  /** Store/dataset footprint estimate — not process/container RAM. */
   "base-dataset-bytes"?: number;
   errors: number;
   "successful-requests": number;

@@ -12,6 +12,14 @@ import VerticalBarChart from "./VerticalBarChart";
 import MemoryBarChart from "./MemoryBarChart";
 import { exportDashboardToPdf } from "../lib/export-dashboard-pdf";
 import { normalizeVendor } from "../lib/vendorColors";
+import {
+  computeComparableMemoryAdvantageRatios,
+  computeComparableMemoryMinMaxRatio,
+  describeMemoryMeasurementScope,
+  resolveRunMemory,
+  toMemoryBarDatum,
+  type ResolvedMemory,
+} from "../lib/memoryDisplay";
 type RunsManifest = Record<string, { filename: string; timestamp: number }[]>;
 
 const filterDataByVendors = (
@@ -195,7 +203,10 @@ export default function DashBoard({
     {
       vendor: string;
       histogram: number[];
+      /** Legacy unrealistic memory string (unverified). */
       memory: string;
+      ramUsage?: string;
+      measuredMemory?: unknown;
       baseDatasetBytes?: number;
     }[]
   >([]);
@@ -570,6 +581,7 @@ export default function DashBoard({
             vendor,
             histogram: normalizeHistogram(histogram_for_type[selectedQuery]),
             memory,
+            ramUsage: memory,
           }))
           .filter((entry) => entry.histogram.length > 0)
       );
@@ -587,6 +599,8 @@ export default function DashBoard({
               run?.result?.histogram_for_type?.[selectedQuery]
             ),
             memory: run?.result?.["ram-usage"] ?? "",
+            ramUsage: run?.result?.["ram-usage"] ?? "",
+            measuredMemory: run?.result?.memory,
             baseDatasetBytes: run?.result?.["base-dataset-bytes"],
           }))
           .filter((entry) => entry.histogram.length > 0)
@@ -833,37 +847,6 @@ export default function DashBoard({
     }))
     .filter((item) => Number.isFinite(item.actualMessagesPerSecond));
 
-  // Telemetry breakdown per run (single-workload per-query view)
-  const telemetryBreakdownPerRun = useMemo(() => {
-    const selectedQuery = selectedOptions.Queries?.[0];
-    if (!selectedQuery) return [];
-
-    // Use filteredResults so it respects vendor/hardware/throughput filters.
-    const runs = filteredResults.length ? filteredResults : validRuns;
-
-    return runs
-      .map((r) => {
-        const tb = r?.result?.telemetry_for_type?.[selectedQuery];
-        if (!tb) return null;
-        return {
-          vendor: r.vendor,
-          platform: r.platform,
-          query: selectedQuery,
-          waitMs: tb["wait-ms"],
-          execMs: tb["exec-ms"],
-          reportMs: tb["report-ms"],
-        };
-      })
-      .filter(Boolean) as Array<{
-      vendor: string;
-      platform?: string;
-      query: string;
-      waitMs: number;
-      execMs: number;
-      reportMs: number;
-    }>;
-  }, [filteredResults, selectedOptions.Queries, validRuns]);
-
   const throughputValues = throughputData.map(
     (item) => item.actualMessagesPerSecond
   );
@@ -898,6 +881,12 @@ export default function DashBoard({
       "single_edge_update",
       "single_vertex_write",
       "single_edge_write",
+      "detach_delete_user",
+      "foreach_loop_mutation",
+      "merge_friend_edge_upsert",
+      "merge_user_insert_path",
+      "merge_user_upsert_existing",
+      "remove_user_property_and_label",
       "write",
     ]);
 
@@ -937,89 +926,42 @@ export default function DashBoard({
     };
   }, [validRuns]);
 
-  const parseMemory = (memory: string): number => {
-    if (!memory) return 0;
-
-    // Parse values like "1.37GB", "800MB", "512kb" and normalize to MB.
-    const match = memory.match(/([\d.]+)\s*([a-zA-Z]+)?/);
-    if (!match) return 0;
-
-    const value = parseFloat(match[1]);
-    if (!Number.isFinite(value)) return 0;
-
-    const unit = (match[2] || "").toLowerCase();
-
-    if (unit.startsWith("g")) {
-      // GB -> MB
-      return value * 1024;
-    }
-    if (unit.startsWith("k")) {
-      // KB -> MB
-      return value / 1024;
-    }
-
-    // Treat everything else ("m", "mb", unknown/empty) as MB
-    return value;
-  };
-
-  const formatBytes = (bytes?: number) => {
-    if (!bytes || bytes <= 0) return "";
-    const mib = bytes / (1024 * 1024);
-    if (mib >= 1024) return `${(mib / 1024).toFixed(2)}GB`;
-    return `${mib.toFixed(1)}MB`;
-  };
-
-  const singleMemory = filteredUnrealistic.map(
-    ({ vendor, memory, baseDatasetBytes }) => {
-      const key = (vendor ?? "").toString().trim().toLowerCase();
-
-      // For vendors without a locally-managed process (Memgraph, Neo4j, Postgres, Mongo,
-      // TigerGraph), prefer the "base dataset" on-disk/store-size estimate (bytes) as the bar
-      // value. This normalizes the chart to dataset footprint rather than process RSS, which is
-      // always "0MB" for Postgres/Mongo/TigerGraph since they only run against external endpoints.
-      const usesBaseDatasetEstimate = [
-        "memgraph",
-        "neo4j",
-        "postgres",
-        "postgresql",
-        "mongo",
-        "mongodb",
-        "tigergraph",
-      ].includes(key);
-
-      if (usesBaseDatasetEstimate && baseDatasetBytes && baseDatasetBytes > 0) {
-        return {
-          vendor,
-          memory: baseDatasetBytes / (1024 * 1024),
-        };
-      }
-
-      return {
-        vendor,
-        memory: parseMemory(memory),
-      };
-    }
+  // Canonical RAM from result.memory.peak-bytes only. Never substitute base-dataset-bytes
+  // or legacy ram-usage strings into claimed efficiency bars/ratios.
+  const resolvedMemory: ResolvedMemory[] = useMemo(
+    () =>
+      filteredUnrealistic.map((entry) =>
+        resolveRunMemory(entry.vendor, {
+          memory: entry.measuredMemory,
+          "ram-usage": entry.ramUsage ?? entry.memory,
+          "base-dataset-bytes": entry.baseDatasetBytes,
+          legacyMemory: entry.memory,
+        })
+      ),
+    [filteredUnrealistic]
   );
 
-  const baseDatasetByVendor = filteredUnrealistic.reduce<Record<string, number>>(
-    (acc, cur) => {
-      if (cur.baseDatasetBytes) acc[cur.vendor] = cur.baseDatasetBytes;
-      return acc;
-    },
-    {}
+  const singleMemory = useMemo(
+    () => resolvedMemory.map(toMemoryBarDatum),
+    [resolvedMemory]
   );
 
-  const singleMemoryValues = singleMemory
-    .map((item) => item.memory)
-    .filter((value) => Number.isFinite(value));
-  const maxSingleMemory = singleMemoryValues.length
-    ? Math.max(...singleMemoryValues)
-    : 0;
-  const minSingleMemory = singleMemoryValues.length
-    ? Math.min(...singleMemoryValues)
-    : 0;
-  const singleMemoryRatio =
-    minSingleMemory !== 0 ? Math.round(maxSingleMemory / minSingleMemory) : 0;
+  // Scope detail stays on the panel title attribute / bar tooltips — not body text.
+  const memoryScopeDescription = useMemo(
+    () => describeMemoryMeasurementScope(resolvedMemory),
+    [resolvedMemory]
+  );
+
+  const { maxMiB: maxSingleMemory, minMiB: minSingleMemory, ratio: singleMemoryRatio } =
+    computeComparableMemoryMinMaxRatio(resolvedMemory);
+  const singleMemoryFalkorRatios =
+    computeComparableMemoryAdvantageRatios(resolvedMemory);
+  // Marketing claim only when comparable sources produce a real multi-vendor advantage.
+  const showMemoryRatioClaim = Boolean(
+    (singleMemoryFalkorRatios && singleMemoryFalkorRatios.length > 0) ||
+      singleMemoryRatio > 1
+  );
+
 
   const workloadType = selectedOptions["Workload Type"];
   useEffect(() => {
@@ -1099,11 +1041,6 @@ export default function DashBoard({
     })),
     false
   );
-  const singleMemoryFalkorRatios = computeFalkordbRatios(
-    singleMemory.map(({ vendor, memory }) => ({ vendor, value: memory })),
-    false
-  );
-
   return (
     <SidebarProvider
       className={
@@ -1384,81 +1321,42 @@ export default function DashBoard({
                 </div>
               </div>
               <div
-                className="bg-muted/50 rounded-xl p-4 min-h-[360px] md:min-h-0 w-full h-full flex flex-col min-w-0 items-center justify-between"
+                className="bg-muted/50 rounded-xl p-4 min-h-[360px] md:min-h-0 w-full h-full flex flex-col min-w-0 items-center"
                 data-pdf-section="memory"
+                title={memoryScopeDescription}
               >
-                <h2 className="text-2xl font-bold text-center font-space">
-                  MEMORY USAGE
-                </h2>
-                <p className="text-gray-600 text-center font-fira">
-                  (LOWER IS BETTER)
-                </p>
-                <p className="pt-1 text-lg font-semibold text-center font-fira pb-1">
-                  <span className="text-[#FF66B3] font-bold">
-                    {singleMemoryFalkorRatios
-                      ? formatFalkordbComparison(singleMemoryFalkorRatios, "less memory than")
-                      : singleMemoryRatio
-                      ? `${singleMemoryRatio}x`
-                      : ""}
-                  </span>{" "}
-                  {singleMemoryFalkorRatios
-                    ? "— better performance, lower overall costs"
-                    : "Better performance, lower overall costs"}
-                </p>
-
-                {!hideHardware && telemetryBreakdownPerRun.length > 0 && (
-                  <div className="w-full pb-2">
-                    <p className="text-xs text-gray-600 text-center font-fira pb-1">
-                      Telemetry breakdown for {telemetryBreakdownPerRun[0].query} (wait / exec / report)
+                <div className="w-full shrink-0 pb-1">
+                  <h2 className="text-2xl font-bold text-center font-space leading-tight">
+                    MEMORY USAGE
+                  </h2>
+                  <p className="text-gray-600 text-center font-fira text-sm leading-tight">
+                    (LOWER IS BETTER)
+                  </p>
+                  {showMemoryRatioClaim && (
+                    <p className="pt-0.5 text-base font-semibold text-center font-fira leading-tight">
+                      <span className="text-[#FF66B3] font-bold">
+                        {singleMemoryFalkorRatios
+                          ? formatFalkordbComparison(
+                              singleMemoryFalkorRatios,
+                              "less memory than"
+                            )
+                          : singleMemoryRatio
+                            ? `${singleMemoryRatio}x less memory`
+                            : ""}
+                      </span>
                     </p>
-                    <div className="w-full overflow-x-auto">
-                      <table className="w-full text-xs font-fira">
-                        <thead>
-                          <tr className="text-left text-gray-600">
-                            <th className="py-1 pr-3">Run</th>
-                            <th className="py-1 pr-3">HW</th>
-                            <th className="py-1 pr-3">wait (ms)</th>
-                            <th className="py-1 pr-3">exec (ms)</th>
-                            <th className="py-1 pr-3">report (ms)</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {telemetryBreakdownPerRun.map((t) => (
-                            <tr
-                              key={`${t.vendor}-${t.platform ?? ""}`}
-                              className="border-t border-gray-200/60"
-                            >
-                              <td className="py-1 pr-3 font-semibold">{t.vendor}</td>
-                              <td className="py-1 pr-3">{t.platform ?? "—"}</td>
-                              <td className="py-1 pr-3">{t.waitMs.toFixed(1)}</td>
-                              <td className="py-1 pr-3">{t.execMs.toFixed(1)}</td>
-                              <td className="py-1 pr-3">{t.reportMs.toFixed(1)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                {Object.keys(baseDatasetByVendor).length > 0 && (
-                  <div className="text-sm text-gray-600 text-center font-fira pb-2">
-                    {Object.entries(baseDatasetByVendor).map(([vendor, bytes]) => (
-                      <div key={vendor}>
-                        {vendor} base dataset estimate: {formatBytes(bytes)}
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <div className="w-full flex-grow flex items-center justify-center min-h-0">
-                  <div className="w-full h-full">
+                  )}
+                </div>
+                <div className="w-full flex-1 min-h-0 flex items-stretch justify-center">
+                  <div className="w-full h-full min-h-[240px]">
                     <MemoryBarChart
                       singleMemory={singleMemory}
                       ratio={singleMemoryRatio}
                       maxValue={maxSingleMemory}
                       minValue={minSingleMemory}
-                      unit="MB"
+                      unit=" MiB"
                       getBarColor={getBarColor}
+                      showRatioBadge={showMemoryRatioClaim}
                     />
                   </div>
                 </div>
