@@ -16,8 +16,6 @@ import {
   computeComparableMemoryAdvantageRatios,
   computeComparableMemoryMinMaxRatio,
   describeMemoryMeasurementScope,
-  footprintEntries,
-  legacyUnverifiedEntries,
   resolveRunMemory,
   toMemoryBarDatum,
   type ResolvedMemory,
@@ -849,37 +847,6 @@ export default function DashBoard({
     }))
     .filter((item) => Number.isFinite(item.actualMessagesPerSecond));
 
-  // Telemetry breakdown per run (single-workload per-query view)
-  const telemetryBreakdownPerRun = useMemo(() => {
-    const selectedQuery = selectedOptions.Queries?.[0];
-    if (!selectedQuery) return [];
-
-    // Use filteredResults so it respects vendor/hardware/throughput filters.
-    const runs = filteredResults.length ? filteredResults : validRuns;
-
-    return runs
-      .map((r) => {
-        const tb = r?.result?.telemetry_for_type?.[selectedQuery];
-        if (!tb) return null;
-        return {
-          vendor: r.vendor,
-          platform: r.platform,
-          query: selectedQuery,
-          waitMs: tb["wait-ms"],
-          execMs: tb["exec-ms"],
-          reportMs: tb["report-ms"],
-        };
-      })
-      .filter(Boolean) as Array<{
-      vendor: string;
-      platform?: string;
-      query: string;
-      waitMs: number;
-      execMs: number;
-      reportMs: number;
-    }>;
-  }, [filteredResults, selectedOptions.Queries, validRuns]);
-
   const throughputValues = throughputData.map(
     (item) => item.actualMessagesPerSecond
   );
@@ -979,14 +946,7 @@ export default function DashBoard({
     [resolvedMemory]
   );
 
-  const memoryFootprints = useMemo(
-    () => footprintEntries(resolvedMemory),
-    [resolvedMemory]
-  );
-  const legacyMemoryNotes = useMemo(
-    () => legacyUnverifiedEntries(resolvedMemory),
-    [resolvedMemory]
-  );
+  // Scope detail stays on the panel title attribute / bar tooltips — not body text.
   const memoryScopeDescription = useMemo(
     () => describeMemoryMeasurementScope(resolvedMemory),
     [resolvedMemory]
@@ -1361,110 +1321,34 @@ export default function DashBoard({
                 </div>
               </div>
               <div
-                className="bg-muted/50 rounded-xl p-4 min-h-[360px] md:min-h-0 w-full h-full flex flex-col min-w-0 items-center justify-between"
+                className="bg-muted/50 rounded-xl p-4 min-h-[360px] md:min-h-0 w-full h-full flex flex-col min-w-0 items-center"
                 data-pdf-section="memory"
+                title={memoryScopeDescription}
               >
-                <h2 className="text-2xl font-bold text-center font-space">
-                  MEMORY USAGE
-                </h2>
-                <p className="text-gray-600 text-center font-fira">
-                  (LOWER IS BETTER — sampled peak RAM)
-                </p>
-                <p
-                  className="text-xs text-gray-600 text-center font-fira px-2 pb-1"
-                  data-memory-scope="true"
-                >
-                  {memoryScopeDescription}
-                </p>
-                {showMemoryRatioClaim ? (
-                  <p className="pt-1 text-lg font-semibold text-center font-fira pb-1">
-                    <span className="text-[#FF66B3] font-bold">
-                      {singleMemoryFalkorRatios
-                        ? formatFalkordbComparison(
-                            singleMemoryFalkorRatios,
-                            "less memory than"
-                          )
-                        : singleMemoryRatio
-                          ? `${singleMemoryRatio}x less memory`
-                          : ""}
-                    </span>{" "}
-                    {singleMemoryFalkorRatios
-                      ? "— better performance, lower overall costs"
-                      : "(same measurement source)"}
+                <div className="w-full shrink-0 pb-1">
+                  <h2 className="text-2xl font-bold text-center font-space leading-tight">
+                    MEMORY USAGE
+                  </h2>
+                  <p className="text-gray-600 text-center font-fira text-sm leading-tight">
+                    (LOWER IS BETTER)
                   </p>
-                ) : (
-                  <p className="pt-1 text-sm text-center font-fira pb-1 text-gray-600">
-                    No RAM efficiency claim — comparable ratios require a positive
-                    measured peak-bytes value with the same source on every selected run.
-                  </p>
-                )}
-
-                {!hideHardware && telemetryBreakdownPerRun.length > 0 && (
-                  <div className="w-full pb-2">
-                    <p className="text-xs text-gray-600 text-center font-fira pb-1">
-                      Telemetry breakdown for {telemetryBreakdownPerRun[0].query} (wait / exec / report)
+                  {showMemoryRatioClaim && (
+                    <p className="pt-0.5 text-base font-semibold text-center font-fira leading-tight">
+                      <span className="text-[#FF66B3] font-bold">
+                        {singleMemoryFalkorRatios
+                          ? formatFalkordbComparison(
+                              singleMemoryFalkorRatios,
+                              "less memory than"
+                            )
+                          : singleMemoryRatio
+                            ? `${singleMemoryRatio}x less memory`
+                            : ""}
+                      </span>
                     </p>
-                    <div className="w-full overflow-x-auto">
-                      <table className="w-full text-xs font-fira">
-                        <thead>
-                          <tr className="text-left text-gray-600">
-                            <th className="py-1 pr-3">Run</th>
-                            <th className="py-1 pr-3">HW</th>
-                            <th className="py-1 pr-3">wait (ms)</th>
-                            <th className="py-1 pr-3">exec (ms)</th>
-                            <th className="py-1 pr-3">report (ms)</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {telemetryBreakdownPerRun.map((t) => (
-                            <tr
-                              key={`${t.vendor}-${t.platform ?? ""}`}
-                              className="border-t border-gray-200/60"
-                            >
-                              <td className="py-1 pr-3 font-semibold">{t.vendor}</td>
-                              <td className="py-1 pr-3">{t.platform ?? "—"}</td>
-                              <td className="py-1 pr-3">{t.waitMs.toFixed(1)}</td>
-                              <td className="py-1 pr-3">{t.execMs.toFixed(1)}</td>
-                              <td className="py-1 pr-3">{t.reportMs.toFixed(1)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                {legacyMemoryNotes.length > 0 && (
-                  <div
-                    className="w-full text-xs text-amber-800/90 text-center font-fira pb-2"
-                    data-memory-legacy="true"
-                  >
-                    <p className="font-semibold">Legacy / unverified ram-usage (not used in ratios)</p>
-                    {legacyMemoryNotes.map(({ vendor, ramUsage }) => (
-                      <div key={`legacy-${vendor}`}>
-                        {vendor}: {ramUsage}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {memoryFootprints.length > 0 && (
-                  <div
-                    className="w-full text-sm text-gray-600 text-center font-fira pb-2 border-t border-gray-200/60 pt-2"
-                    data-memory-footprint="true"
-                  >
-                    <p className="font-semibold text-xs uppercase tracking-wide text-gray-500 pb-1">
-                      Dataset / store footprint (not process RAM)
-                    </p>
-                    {memoryFootprints.map(({ vendor, label }) => (
-                      <div key={`footprint-${vendor}`}>
-                        {vendor} base-dataset estimate: {label}
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <div className="w-full flex-grow flex items-center justify-center min-h-0">
-                  <div className="w-full h-full">
+                  )}
+                </div>
+                <div className="w-full flex-1 min-h-0 flex items-stretch justify-center">
+                  <div className="w-full h-full min-h-[240px]">
                     <MemoryBarChart
                       singleMemory={singleMemory}
                       ratio={singleMemoryRatio}

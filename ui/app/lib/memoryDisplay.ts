@@ -1,11 +1,14 @@
 /**
  * Dashboard helpers for the optional `result.memory` measured-RAM contract.
  *
- * Canonical RAM is chartable only when every contract field is present and valid:
+ * Canonical RAM is preferred when every contract field is present and valid:
  * source ∈ {container-working-set, process-rss}, positive peak/current bytes with
  * current ≤ peak, positive integer samples, positive finite sample-interval-ms.
- * Incomplete objects are never completed with defaults. Legacy `ram-usage` strings
- * are display-only (legacy/unverified). `base-dataset-bytes` is footprint only.
+ * Incomplete objects are never completed with defaults.
+ *
+ * Legacy `ram-usage` strings are still charted as bars when parseable so the
+ * dashboard always shows visual bars, but they remain legacy/unverified and are
+ * never used for efficiency ratio claims. `base-dataset-bytes` is footprint only.
  */
 
 export type CanonicalMemorySource = "container-working-set" | "process-rss";
@@ -37,25 +40,29 @@ export interface ResolvedMemory {
   samples?: number;
   sampleIntervalMs?: number;
   /**
-   * Chart Y value in MiB for measured peaks only.
-   * null => unavailable / not chartable as claimed RAM (render N/A, never a zero bar claim).
+   * Chart Y value in MiB when a bar can be drawn (measured peak or parseable
+   * legacy ram-usage). null => truly unavailable (N/A / unparseable).
    */
   chartValueMiB: number | null;
-  /** Human label for the measured or unavailable peak (e.g. "12.5 MiB", "N/A"). */
+  /** Human label for the measured, legacy, or unavailable value. */
   displayLabel: string;
   /** Raw legacy ram-usage string when present and not a canonical N/A placeholder. */
   legacyRamUsage?: string;
   /** Separate non-RAM footprint estimate (store/dataset size). */
   baseDatasetBytes?: number;
+  /** Multi-line tooltip detail for the memory bar. */
+  tooltipLines?: string[];
 }
 
 export interface MemoryBarDatum {
   vendor: string;
-  /** null means unavailable — chart must not treat this as 0 RAM. */
+  /** null means unavailable — chart must not invent a fake RAM value. */
   memoryMiB: number | null;
   kind: MemoryKind;
   source?: string;
   displayLabel: string;
+  /** Extra hover detail (source, samples, legacy caveat, etc.). */
+  tooltipLines?: string[];
 }
 
 export interface MemoryComparisonRatio {
@@ -137,6 +144,12 @@ export function parseMeasuredMemory(raw: unknown): MeasuredMemory | null {
 export function formatBinaryBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "N/A";
   const mib = bytes / (1024 * 1024);
+  return formatMiB(mib);
+}
+
+/** Format an already-converted MiB quantity with MiB/GiB labels. */
+export function formatMiB(mib: number): string {
+  if (!Number.isFinite(mib) || mib < 0) return "N/A";
   if (mib >= 1024) {
     const gib = mib / 1024;
     const text = gib >= 10 ? gib.toFixed(1) : gib.toFixed(2);
@@ -144,13 +157,58 @@ export function formatBinaryBytes(bytes: number): string {
   }
   if (mib >= 10) return `${mib.toFixed(1)} MiB`;
   if (mib >= 1) return `${mib.toFixed(2)} MiB`;
-  if (bytes === 0) return "0 MiB";
+  if (mib === 0) return "0 MiB";
   // Sub-MiB positive values: still show fractional MiB rather than claiming 0.
   return `${mib.toFixed(3)} MiB`;
 }
 
 export function bytesToMiB(bytes: number): number {
   return bytes / (1024 * 1024);
+}
+
+/**
+ * Parse legacy ram-usage display strings into MiB for bar charts.
+ * Accepts MB/MiB/GB/GiB/KB/KiB/B (decimal MB/GB treated as 10^n for historical
+ * strings; binary MiB/GiB when the unit is explicit). Returns null when blank,
+ * N/A, or unparseable — never invents a value.
+ */
+export function parseLegacyRamUsageToMiB(ramUsage: unknown): number | null {
+  if (ramUsage === undefined || ramUsage === null) return null;
+  if (isRamUsageUnavailable(ramUsage)) return null;
+  const raw = String(ramUsage).trim();
+  const match = raw.match(
+    /^([+-]?(?:\d+(?:[.,]\d+)?|\.[\d]+))\s*([a-zA-Z]+)?$/
+  );
+  if (!match) return null;
+
+  const amount = parseFloat(match[1].replace(",", "."));
+  if (!Number.isFinite(amount) || amount < 0) return null;
+
+  const unit = (match[2] ?? "MiB").toLowerCase();
+  switch (unit) {
+    case "b":
+    case "byte":
+    case "bytes":
+      return amount / (1024 * 1024);
+    case "k":
+    case "kb":
+    case "kib":
+      return amount / 1024;
+    case "m":
+    case "mb":
+    case "mib":
+      return amount;
+    case "g":
+    case "gb":
+    case "gib":
+      return amount * 1024;
+    case "t":
+    case "tb":
+    case "tib":
+      return amount * 1024 * 1024;
+    default:
+      return null;
+  }
 }
 
 export type RunMemoryInput = {
@@ -163,7 +221,8 @@ export type RunMemoryInput = {
 
 /**
  * Resolve how a run should present RAM for the dashboard.
- * Measured peak-bytes always wins. base-dataset-bytes is attached only as footprint.
+ * Measured peak-bytes always wins. Parseable legacy ram-usage still yields a
+ * chart bar (unverified). base-dataset-bytes is attached only as footprint.
  * Unknown/non-canonical memory.source never becomes measured (falls through).
  */
 export function resolveRunMemory(
@@ -176,6 +235,14 @@ export function resolveRunMemory(
   const measured = parseMeasuredMemory(input?.memory);
   if (measured) {
     const peakBytes = measured["peak-bytes"];
+    const chartValueMiB = bytesToMiB(peakBytes);
+    const displayLabel = formatBinaryBytes(peakBytes);
+    const tooltipLines = [
+      `Sampled peak: ${displayLabel}`,
+      `Source: ${measured.source}`,
+      `Current: ${formatBinaryBytes(measured["current-bytes"])}`,
+      `Samples: ${measured.samples} @ ${measured["sample-interval-ms"]} ms`,
+    ];
     return {
       vendor,
       kind: "measured",
@@ -184,9 +251,10 @@ export function resolveRunMemory(
       currentBytes: measured["current-bytes"],
       samples: measured.samples,
       sampleIntervalMs: measured["sample-interval-ms"],
-      chartValueMiB: bytesToMiB(peakBytes),
-      displayLabel: formatBinaryBytes(peakBytes),
+      chartValueMiB,
+      displayLabel,
       baseDatasetBytes,
+      tooltipLines,
     };
   }
 
@@ -196,13 +264,26 @@ export function resolveRunMemory(
     typeof legacyCandidate === "string" ? legacyCandidate.trim() : "";
 
   if (legacy && !isRamUsageUnavailable(legacy)) {
+    const parsedMiB = parseLegacyRamUsageToMiB(legacy);
+    const displayLabel =
+      parsedMiB === null ? legacy : formatMiB(parsedMiB);
+    const tooltipLines = [
+      `Reported value: ${legacy}`,
+      parsedMiB === null
+        ? "Could not parse legacy ram-usage into a bar value"
+        : `Charted as: ${displayLabel}`,
+      "Legacy / unverified ram-usage (not a sampled peak)",
+      "Not used for RAM efficiency ratio claims",
+    ];
     return {
       vendor,
       kind: "legacy-unverified",
-      chartValueMiB: null,
-      displayLabel: "N/A",
+      // Still draw a bar whenever the legacy string is parseable.
+      chartValueMiB: parsedMiB,
+      displayLabel: parsedMiB === null ? "N/A" : displayLabel,
       legacyRamUsage: legacy,
       baseDatasetBytes,
+      tooltipLines,
     };
   }
 
@@ -212,22 +293,31 @@ export function resolveRunMemory(
     chartValueMiB: null,
     displayLabel: "N/A",
     baseDatasetBytes,
+    tooltipLines: [
+      "Measured RAM peak unavailable (N/A)",
+      "No parseable legacy ram-usage string either",
+    ],
   };
 }
 
 export function toMemoryBarDatum(resolved: ResolvedMemory): MemoryBarDatum {
   return {
     vendor: resolved.vendor,
-    memoryMiB: resolved.kind === "measured" ? resolved.chartValueMiB : null,
+    // Chart measured peaks and parseable legacy values; leave true N/A as null.
+    memoryMiB:
+      resolved.chartValueMiB === null || resolved.chartValueMiB === undefined
+        ? null
+        : resolved.chartValueMiB,
     kind: resolved.kind,
     source: resolved.source,
     displayLabel: resolved.displayLabel,
+    tooltipLines: resolved.tooltipLines,
   };
 }
 
 /**
- * Vendors without a chartable measured peak — for per-bar N/A captions when
- * Chart.js skips null datalabels on a mixed measured/unavailable set.
+ * Vendors without any chartable value — for per-bar N/A captions when Chart.js
+ * skips null datalabels on a mixed available/unavailable set.
  */
 export function unavailableMemoryAnnotations(
   items: Array<ResolvedMemory | MemoryBarDatum>
@@ -316,8 +406,18 @@ export function describeMemoryMeasurementScope(
   items: ResolvedMemory[]
 ): string {
   const measured = items.filter((i) => i.kind === "measured");
+  const legacyCharted = items.filter(
+    (i) =>
+      i.kind === "legacy-unverified" &&
+      i.chartValueMiB !== null &&
+      i.chartValueMiB !== undefined
+  );
+
   if (!measured.length) {
-    return "No measured RAM peak available for the selected runs (sampled peak requires result.memory with canonical source).";
+    if (legacyCharted.length) {
+      return "Bars use legacy ram-usage strings (unverified). Hover a bar for details — not used for RAM efficiency claims.";
+    }
+    return "No chartable RAM value for the selected runs (need result.memory or a parseable ram-usage string).";
   }
 
   const sources = Array.from(
@@ -349,7 +449,11 @@ export function describeMemoryMeasurementScope(
   const sampleNote =
     minSamples > 0 ? `; ≥${minSamples} sample(s) per run` : "";
 
-  return `Sampled peak RAM (${sourceText})${intervalText}${sampleNote}. Bars use peak-bytes only.`;
+  const legacyNote = legacyCharted.length
+    ? " Some bars use legacy ram-usage (unverified)."
+    : "";
+
+  return `Sampled peak RAM (${sourceText})${intervalText}${sampleNote}. Bars use peak-bytes when measured.${legacyNote}`;
 }
 
 export function footprintEntries(

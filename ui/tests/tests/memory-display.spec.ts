@@ -9,6 +9,7 @@ import {
   isCanonicalMemorySource,
   isRamUsageUnavailable,
   legacyUnverifiedEntries,
+  parseLegacyRamUsageToMiB,
   parseMeasuredMemory,
   resolveRunMemory,
   toMemoryBarDatum,
@@ -105,14 +106,35 @@ test.describe("memoryDisplay helper (result.memory contract)", () => {
       "base-dataset-bytes": 11_362_304,
     });
     expect(legacyOnly.kind).toBe("legacy-unverified");
-    expect(legacyOnly.chartValueMiB).toBeNull();
+    // Parseable legacy strings still chart as bars (unverified).
+    expect(legacyOnly.chartValueMiB).toBe(0);
     expect(legacyOnly.legacyRamUsage).toBe("0MB");
-    expect(toMemoryBarDatum(legacyOnly).memoryMiB).toBeNull();
+    expect(toMemoryBarDatum(legacyOnly).memoryMiB).toBe(0);
+    expect(legacyOnly.tooltipLines?.some((l) => /unverified/i.test(l))).toBe(
+      true
+    );
+
+    const legacyMb = resolveRunMemory("falkordb1", { "ram-usage": "465.9MB" });
+    expect(legacyMb.kind).toBe("legacy-unverified");
+    expect(legacyMb.chartValueMiB).toBeCloseTo(465.9, 5);
+    expect(toMemoryBarDatum(legacyMb).memoryMiB).toBeCloseTo(465.9, 5);
+    expect(legacyMb.displayLabel).toMatch(/MiB/);
 
     const na = resolveRunMemory("mongo", { "ram-usage": "N/A" });
     expect(na.kind).toBe("unavailable");
     expect(na.displayLabel).toBe("N/A");
     expect(na.chartValueMiB).toBeNull();
+  });
+
+  test("parseLegacyRamUsageToMiB covers common summary formats", () => {
+    expect(parseLegacyRamUsageToMiB("465.9MB")).toBeCloseTo(465.9, 5);
+    expect(parseLegacyRamUsageToMiB("15MB")).toBe(15);
+    expect(parseLegacyRamUsageToMiB("332.5MiB")).toBeCloseTo(332.5, 5);
+    expect(parseLegacyRamUsageToMiB("1.37GB")).toBeCloseTo(1.37 * 1024, 5);
+    expect(parseLegacyRamUsageToMiB("2.81GiB")).toBeCloseTo(2.81 * 1024, 5);
+    expect(parseLegacyRamUsageToMiB("N/A")).toBeNull();
+    expect(parseLegacyRamUsageToMiB("")).toBeNull();
+    expect(parseLegacyRamUsageToMiB("not-a-size")).toBeNull();
   });
 
   test("isRamUsageUnavailable treats N/A and blanks as unavailable", () => {
@@ -204,7 +226,15 @@ test.describe("memoryDisplay helper (result.memory contract)", () => {
       resolveRunMemory("Neo4j", { "ram-usage": "400MB" }),
     ];
     expect(canCompareMeasuredMemory(legacyMix)).toBe(false);
+    expect(computeComparableMemoryAdvantageRatios(legacyMix)).toBeNull();
+    expect(computeComparableMemoryMinMaxRatio(legacyMix).ratio).toBe(0);
     expect(legacyUnverifiedEntries(legacyMix)).toHaveLength(2);
+    // Bars are still drawn from parseable legacy strings.
+    expect(legacyMix.map(toMemoryBarDatum).map((b) => b.memoryMiB)).toEqual([
+      100,
+      400,
+    ]);
+    expect(describeMemoryMeasurementScope(legacyMix)).toMatch(/legacy ram-usage/i);
   });
 
   test("no less-memory marketing claim when Falkor uses equal or more RAM", () => {
@@ -247,7 +277,7 @@ test.describe("memoryDisplay helper (result.memory contract)", () => {
     expect(computeComparableMemoryAdvantageRatios(falkorEqual)).toBeNull();
   });
 
-  test("unavailableMemoryAnnotations lists N/A vendors on partial sets", () => {
+  test("unavailableMemoryAnnotations lists only true N/A vendors on partial sets", () => {
     const mixed = [
       resolveRunMemory("FalkorDB", {
         memory: valid({
@@ -263,8 +293,10 @@ test.describe("memoryDisplay helper (result.memory contract)", () => {
       }),
     ];
     const bars = mixed.map(toMemoryBarDatum);
+    // Postgres legacy 12MB is chartable — only Neo4j is N/A.
+    expect(bars.find((b) => b.vendor === "Postgres")?.memoryMiB).toBe(12);
     const na = unavailableMemoryAnnotations(bars);
-    expect(na.map((x) => x.vendor).sort()).toEqual(["Neo4j", "Postgres"]);
+    expect(na.map((x) => x.vendor)).toEqual(["Neo4j"]);
     expect(na.every((x) => x.label === "N/A")).toBe(true);
     // Measured row is not annotated as N/A.
     expect(na.find((x) => x.vendor === "FalkorDB")).toBeUndefined();
@@ -281,7 +313,7 @@ test.describe("memoryDisplay helper (result.memory contract)", () => {
     expect(feet).toHaveLength(1);
     expect(feet[0].label).toMatch(/MiB/);
     expect(toMemoryBarDatum(items[0]).memoryMiB).toBeNull();
-    expect(describeMemoryMeasurementScope(items)).toMatch(/No measured RAM peak/);
+    expect(describeMemoryMeasurementScope(items)).toMatch(/No chartable RAM/);
   });
 
   test("scope description labels sampled-peak source", () => {
