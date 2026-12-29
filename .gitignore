@@ -32,3 +32,9 @@ prometheus.yml
 Results-*/
 csv_output/
 
+# Local benchmark run reports (not project documentation).
+/[0-9]*-*.md
+/*-vs-*.md
+/extended-core-timeout-analysis.md
+/rust-edge-rs-timeout-issue.md
+
