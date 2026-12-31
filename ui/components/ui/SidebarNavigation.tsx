@@ -603,7 +603,7 @@ LIMIT 10`
   {
     name: "Algorithm: PageRank Summary",
     id: "algo_pagerank_summary",
-    description: "Runs PageRank and returns one representative score.",
+    description: "Legacy PageRank score sample: LIMIT 1 still computes global PageRank. The dedicated native suite uses fully consumed summaries and separate validation.",
     cypher: "// FalkorDB:\nCALL algo.pageRank('User', null)\nYIELD node, score\nRETURN score\nLIMIT 1\n\n// Neo4j:\nCALL gds.pageRank.stream('benchmark_algo_graph')\nYIELD nodeId, score\nRETURN score\nLIMIT 1\n\n// Memgraph:\nCALL pagerank.get()\nYIELD node, rank\nRETURN rank AS score\nLIMIT 1",
     tigergraph: "// Fixed at 10 iterations / damping 0.85 for deterministic runtime; reports the\n// top-ranked vertex's score (mirrors the other engines' LIMIT 1 on score).\nCREATE OR REPLACE QUERY algo_pagerank_summary() FOR GRAPH benchmark_graph {\n  SumAccum<FLOAT> @recvd_score = 0.0;\n  SumAccum<FLOAT> @rank = 1.0;\n  MaxAccum<FLOAT> @@top_score = 0.0;\n  FLOAT damping = 0.85;\n  INT iterations = 10;\n  INT i = 0;\n  INT num_vertices;\n\n  All = {User.*};\n  num_vertices = All.size();\n\n  WHILE i < iterations DO\n    All = SELECT s FROM All:s -(Friend:e)-> User:t\n          ACCUM t.@recvd_score += s.@rank / (s.outdegree(\"Friend\") + 1);\n    All = SELECT s FROM All:s\n          POST-ACCUM\n            s.@rank = (1.0 - damping) / num_vertices + damping * s.@recvd_score,\n            s.@recvd_score = 0.0;\n    i = i + 1;\n  END;\n\n  All = SELECT s FROM All:s\n        ORDER BY s.@rank DESC\n        LIMIT 1\n        POST-ACCUM @@top_score += s.@rank;\n  PRINT @@top_score AS score;\n}"
   },
@@ -617,14 +617,14 @@ LIMIT 10`
   {
     name: "Algorithm: MSF Summary",
     id: "algo_msf_summary",
-    description: "Runs minimum spanning forest style summary and returns edge/weight stats.",
+    description: "Legacy spanning-forest summary. Cross-vendor single-source trees and approximations are not equivalent to a full MSF; the dedicated native suite validates all trees.",
     cypher: "// FalkorDB:\nCALL algo.MSF({ weightAttribute: 'bench_capacity' })\nYIELD edges\nRETURN size(edges) AS edge_count,\nreduce(total = 0.0, edge IN edges | total + coalesce(toFloat(edge.bench_capacity), 0.0)) AS total_weight",
     tigergraph: "// Approximates a spanning tree via plain BFS (non-tree edges are skipped), rather than a\n// true minimum-weight spanning forest via Boruvka/Kruskal/Prim + union-find.\nCREATE OR REPLACE QUERY algo_msf_summary(VERTEX<User> source_id) FOR GRAPH benchmark_graph {\n  OrAccum @visited = false;\n  SumAccum<INT> @@edge_count = 0;\n  SumAccum<FLOAT> @@total_weight = 0.0;\n\n  Frontier = {source_id};\n  Frontier = SELECT s FROM Frontier:s ACCUM s.@visited = true;\n\n  WHILE Frontier.size() > 0 DO\n    Frontier = SELECT t FROM Frontier:s -(Friend:e)-> User:t\n               WHERE t.@visited == false\n               ACCUM @@edge_count += 1, @@total_weight += e.bench_capacity\n               POST-ACCUM t.@visited = true;\n  END;\n\n  PRINT @@edge_count AS edge_count, @@total_weight AS total_weight;\n}"
   },
   {
     name: "Algorithm: Harmonic Summary",
     id: "algo_harmonic_summary",
-    description: "Computes harmonic centrality summary statistics.",
+    description: "FalkorDB computes directed, HLL-approximate harmonic centrality. The dedicated native suite uses tolerance-based oracles; vendor substitutes are not assumed equivalent.",
     cypher: "// FalkorDB:\nCALL algo.HarmonicCentrality()\nYIELD node, score\nRETURN count(node) AS node_count, avg(score) AS avg_score, max(score) AS max_score",
     tigergraph: "// Scoped to a single fixed seed vertex (id=1) to keep the query tractable, rather than\n// full O(V*(V+E)) harmonic centrality over every vertex.\nCREATE OR REPLACE QUERY algo_harmonic_summary() FOR GRAPH benchmark_graph {\n  VERTEX<User> seed = to_vertex(\"1\", \"User\");\n  OrAccum @visited = false;\n  SumAccum<INT> @dist = 0;\n  SumAccum<FLOAT> @@score = 0.0;\n\n  Frontier = {seed};\n  Frontier = SELECT s FROM Frontier:s ACCUM s.@visited = true, s.@dist = 0;\n\n  WHILE Frontier.size() > 0 DO\n    Frontier = SELECT t FROM Frontier:s -(Friend:e)-> User:t\n               WHERE t.@visited == false\n               ACCUM t.@dist = s.@dist + 1\n               POST-ACCUM\n                 t.@visited = true,\n                 @@score += 1.0 / t.@dist;\n  END;\n\n  PRINT 1 AS node_count, @@score AS avg_score, @@score AS max_score;\n}"
   }

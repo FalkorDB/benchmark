@@ -117,7 +117,7 @@ just build            # build all targets/features
 just clippy           # strict clippy (warnings denied)
 just test             # run the unit + integration test suite
 just test-one query_builder  # run a single test by name filter
-just ci               # everything the Rust CI runs: build + clippy + test
+just ci               # Rust CI: build + clippy + test + wrapper safety tests
 ```
 
 ### Documentation checks
@@ -158,6 +158,206 @@ just ui-lint          # lint
 just ui-build         # production build
 just ui-dev           # start the dev server
 just ui-smoke         # Playwright smoke test (starts its own dev server)
+```
+
+### Algorithms in the main multi-worker OLTP workload
+
+Use `ALGORITHMS=all` on the **normal dataset wrappers** to run all ten native
+FalkorDB algorithm families alongside the usual OLTP reads and writes, through the
+same scheduler, `PARALLEL` workers, `MPS`, metrics, and comparison reports.
+**Do not enable `ALGORITHM_SUITE` for this workflow.** A-star remains excluded.
+
+Medium dataset, 20K measured requests, 5% writes, 0.25% per algorithm, comparing
+the existing 6.4.0 / 6.4.2 endpoints:
+
+```bash
+ALGORITHM_SUITE=0 \
+ALGORITHMS=all ALGORITHM_RATIO_PER_ALGORITHM=0.0025 WORKLOAD_SEED=42 \
+QUERIES_COUNT=20000 WRITE_RATIO=0.05 QUERY_PROFILE=baseline \
+PARALLEL=8 MPS=2000 FALKOR_QUERY_TIMEOUT_MS=20000 \
+RUN_FALKOR=1 RUN_FALKOR_2=1 \
+FALKOR_ENDPOINT=falkor://127.0.0.1:16420 \
+FALKOR_ENDPOINT_2=falkor://127.0.0.1:16422 \
+FALKOR_NAME=falkordb-6.4.0 FALKOR_2_NAME=falkordb-6.4.2 \
+RUN_NEO4J=0 RUN_MEMGRAPH=0 RUN_POSTGRES=0 RUN_MONGO=0 RUN_TIGERGRAPH=0 \
+RESULTS_DIR=Results-medium-640-vs-642-all-algorithms \
+./scripts/run_medium_benchmark.sh
+```
+
+**This is the normal destructive setup path:** the wrapper resets and loads the
+enabled target graphs, then runs and aggregates the comparison using its usual
+reporting/publication behavior. Point it only at dedicated benchmark instances.
+It generates one serialized FalkorDB query file reused by both versions.
+The primary and secondary images/resources must otherwise be configured comparably.
+
+The exact measured mix is **1,000 writes + 18,500 ordinary reads + 50 requests
+for each of ten algorithms**. Fractions are relative to all requests, not reads.
+Quotas are rounded per family and for writes; oversubscribed totals fail.
+The three ordinary shortest-path query families are excluded only in this exact
+quota mode because they also invoke SPpaths and would otherwise exceed its budget.
+The dedicated `algo_sppaths_summary` accounts for that family instead.
+
+All three wrappers support `ALGORITHMS`, `ALGORITHM_RATIO_PER_ALGORITHM` and
+`WORKLOAD_SEED`. Select a subset with e.g. `ALGORITHMS=bfs,wcc,pagerank`.
+Unset `ALGORITHMS` to retain legacy four-flag behavior and sampling defaults.
+Explicit native selection rejects incompatible enabled vendors and conflicting
+legacy enable flags **before** any wipe/load; it does not silently substitute
+cross-engine approximations.
+
+Equivalent direct generation (use the ordinary `run` command afterward):
+
+```bash
+just run -- generate-queries --vendor falkor --dataset medium --size 20000 \
+  --write-ratio 0.05 --algorithms all --algorithm-ratio-per-algorithm 0.0025 \
+  --seed 42 --query-profile baseline --name medium-algorithms.jsonl
+just run -- run --vendor falkor --name medium-algorithms.jsonl \
+  --parallel 8 --mps 2000 --endpoint falkor://127.0.0.1:16420 \
+  --results-dir Results-medium-native-640
+```
+
+Mixed-write safety:
+- Seed-based algorithms select **live** nodes or adjacent node pairs inside each
+  read statement, limit seed bindings to one despite duplicate user IDs, and
+  tolerate seeds/edges removed by preceding writes. BFS/path expansion is bounded.
+- Global algorithms operate on the current `User`/`Friend` graph, without a static
+  projection, preselected IDs, or equality checks against pre-run node counts.
+- MSF and max-flow use `bench_capacity`, which normal edge creation/update/merge
+  statements maintain atomically. Preflight backfills missing capacities, rejects
+  nonpositive values, and rejects parallel Friend edges for max-flow. Existing
+  edge writes use `MERGE`, preserving the simple-edge invariant; arbitrary external
+  parallel-edge writes are outside this supported mutation contract.
+- An exhausted seed range or empty graph is recorded as a distinct no-op, not an
+  algorithm error or a fast successful algorithm latency sample.
+  `benchmark_algorithm_outcomes_total{vendor,query,outcome}` distinguishes
+  `executed`, `seedless`, `empty-graph`, `error` and `timeout`. Requested quotas
+  count attempts; inspect actual executed/no-op/error counts in the results.
+- New workloads carry a `live_algorithm` result-contract marker; historical files
+  deserialize with it unset and retain their original queries and result handling.
+
+Normal run archives include the exact `queries.jsonl`, quota/seed metadata in
+`meta.json`, and outcomes in `metrics.prom`. `--focus-query` cannot be combined
+with exact native algorithm selection. Betweenness sampling seeds are nonzero;
+CDLP remains nondeterministic and global algorithms can materially delay writes.
+There is **no separate algorithm lane, concurrency cap, or semaphore** in this
+workflow: all requests contend through the normal worker pool. At 50 samples per
+algorithm, tail percentiles are diagnostic, not statistically stable estimates.
+Live validation uses eight workers, a 1,000-request mixed workload with 25% writes,
+and adversarial duplicate/deleted seeds on disposable graphs on both 6.4.x versions.
+
+### Standalone native algorithm correctness and isolated checks
+
+For independent correctness/isolated diagnostics, `benchmark algorithms` covers
+ten native FalkorDB families: `bfs`, `sppaths`,
+`sspaths`, `msf`, `pagerank`, `betweenness`, `harmonic`, `wcc`, `cdlp`, and
+`maxflow`. A-star is deferred until server-side support is available. This lane
+does not change legacy workload files, engine comparisons, or dashboard defaults.
+
+Run correctness checks without loading Pokec or clearing any existing graph:
+
+```bash
+just algorithms --endpoint falkor://127.0.0.1:16422 \
+  --mode correctness --results-dir Results-algorithm-correctness
+```
+
+The runner discovers procedures, creates uniquely named `bench_algorithms_*`
+graphs, checks independent small-graph oracles, then deletes only those owned graphs.
+Fixtures include disconnected components, an isolate, filter-excluded labels/types,
+weighted paths, and single-/multiple-source flow networks. Missing explicitly
+selected procedures fail unless `--skip-unsupported` is used; `all-supported`
+records unavailable families as skipped. An empty selection still fails.
+
+Isolated performance runs correctness preflight first, then reads an existing,
+indexed `User`/`Friend` graph with positive `bench_capacity` values. It does not
+load data or backfill properties implicitly. Start with small datasets and narrow
+selections before expensive full-graph algorithms:
+
+```bash
+just algorithms --endpoint falkor://127.0.0.1:16422 \
+  --mode isolated --graph falkor --algorithms bfs,wcc,pagerank \
+  --repetitions 5 --warmups 1 --seed 42 --timeout-ms 20000 \
+  --results-dir Results-algorithm-pilot
+```
+
+All three size wrappers expose the same early suite path, bypassing their legacy
+wipe/load/multi-engine pipeline. The wrapper size is only informational: the graph's
+actual counts are recorded, not assumed from its name.
+
+```bash
+ALGORITHM_SUITE=1 ALGORITHM_MODE=correctness \
+FALKOR_ENDPOINT=falkor://127.0.0.1:16422 \
+RESULTS_DIR=Results-algorithm-wrapper ./scripts/run_small_benchmark.sh
+```
+
+Suite environment controls are `ALGORITHMS`, `ALGORITHM_MODE`, `ALGORITHM_GRAPH`,
+`ALGORITHM_REPETITIONS` (5), `ALGORITHM_WARMUPS` (1), `ALGORITHM_SEED` (42),
+`ALGORITHM_TIMEOUT_MS` (20000), `ALGORITHM_PREPARE_WEIGHTED` (0),
+`ALGORITHM_SKIP_UNSUPPORTED` (0), and `BINARY` (optional executable; otherwise uses
+Cargo release mode). Default mode is `isolated`, graph is `falkor`, selection is
+`all-supported`, and concurrency is one in isolated mode. Do not combine suite
+selection with enabled legacy `ENABLE_ALGO_*` flags. Without `ALGORITHM_SUITE`,
+the wrappers retain their legacy defaults; small/medium now honor `QUERY_PROFILE`.
+
+**Weighted and mixed runs must target a dedicated graph whose name starts with
+`bench_algorithms_data_`.** Import a separate copy of the dataset under that key;
+the runner does not clone or reset the caller's data. `--prepare-weighted` explicitly
+adds version-1 positive synthetic `Friend.bench_weight` (1..97) and `bench_cost`
+(1..11), preserving existing capacity values and filling missing capacities (1..20).
+Weighted paths and MSF use `bench_weight`; max-flow continues to use capacity.
+The original cached inputs and baseline graph remain untouched. These added
+properties and mixed writes persist, including after a failed run.
+
+Mixed mode uses **one algorithm worker plus one independent ordinary worker**:
+heavy admission never occupies the ordinary worker. It is a synthetic contention
+lane, not replay of the legacy OLTP query distribution. Ordinary requests look up
+the known-existing seed; writes increment only `User.bench_touch`.
+
+```bash
+just algorithms --endpoint falkor://127.0.0.1:16422 \
+  --mode mixed --graph bench_algorithms_data_small \
+  --algorithms bfs,wcc --requests 1000 --algorithm-share 0.01 \
+  --write-ratio 0.05 --allow-mixed-writes --seed 42 \
+  --results-dir Results-algorithm-contention
+```
+
+Algorithm and write quotas are rounded once against **all requests**, not reads.
+The example schedules exactly 10 algorithm requests, 50 writes, and 940 ordinary
+reads. Algorithm allocation is by family, rotating variants within each family.
+Seeded per-lane ordering is reproducible; concurrent completion order is not.
+Wrapper equivalents are `ALGORITHM_REQUESTS`, `ALGORITHM_SHARE`,
+`ALGORITHM_WRITE_RATIO`, and `ALGORITHM_ALLOW_MIXED_WRITES`.
+Seeds must be nonzero signed-64-bit values; betweenness seed zero is time-based
+on the server and is rejected.
+
+Each new results directory receives `algorithms.json`: native module versions and
+capabilities, registry/approximation metadata, fixture source snapshots, actual graph
+counts/indexes, all case definitions and raw scalar results, separate correctness,
+warmup and measurement samples, failures/timeouts, and latency summaries. Small
+runs are marked `pilot-only`; p95/p99 require at least 100 successful samples.
+Queue admission time and service time are separate. Server wait/execute/report
+durations are best-effort graph-scoped diagnostics converted from milliseconds to
+microseconds; missing telemetry is not reported as zero.
+
+Any execution or validation failure stops further dispatch. A timeout quarantines
+the run and retains owned fixture graph names in its report; client cancellation
+is **not** treated as server cancellation. Check server activity/quiescence before
+starting another run, and reset only disposable instances you own. Existing results
+are never overwritten. Suite archives are not automatically published to the UI.
+
+Algorithm-specific caveats:
+- Harmonic centrality is HLL-approximate and directed; tests use score tolerances.
+- Betweenness is seeded/sampled; PageRank is iterative; CDLP is nondeterministic.
+- WCC/CDLP validate partitions without comparing arbitrary component/community IDs.
+- MSF aggregates all trees, including disconnected-component fixtures.
+- Max-flow exposes a total, not per-edge flows: known values and independent
+  max-flow/min-cut oracles are checked, not unavailable per-edge flow balances.
+- Other vendors' similarly named algorithms are not assumed equivalent.
+
+Use `just test-algorithm-wrappers` for non-destructive argument/safety checks.
+Unit tests include a local protocol stub; live tests are opt-in:
+
+```bash
+ALGORITHM_TEST_ENDPOINTS=falkor://127.0.0.1:16420,falkor://127.0.0.1:16422 \
+  just test-one live_native_suite_and_dataset_lifecycle
 ```
 
 #### run the benchmark

@@ -73,6 +73,8 @@ use tracing::{error, info, instrument};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::{fmt, EnvFilter};
 mod aggregator;
+#[cfg(test)]
+mod oltp_worker_tests;
 
 use url::Url;
 
@@ -290,6 +292,9 @@ async fn async_main(cli: Cli) -> BenchmarkResult<()> {
     subscriber.init();
 
     match cli.command {
+        Commands::Algorithms { options } => {
+            benchmark::algorithm_suite::run(options).await?;
+        }
         GenerateAutoComplete { shell } => {
             eprintln!("Generating completion file for {shell}...");
             print_completions(shell, &mut cmd);
@@ -432,6 +437,7 @@ async fn async_main(cli: Cli) -> BenchmarkResult<()> {
         }
 
         Commands::GenerateQueries {
+            oltp_algorithms,
             vendor,
             size,
             dataset,
@@ -445,6 +451,13 @@ async fn async_main(cli: Cli) -> BenchmarkResult<()> {
             focus_queries,
         } => {
             validate_query_coverage_profile_support(vendor, query_profile)?;
+            let oltp_config=oltp_algorithms.resolve()?;
+            if oltp_config.is_some() && vendor!=Vendor::Falkor {
+                return Err(OtherError("--algorithms native OLTP selection currently supports only --vendor falkor".into()));
+            }
+            if oltp_config.is_some() && !focus_queries.is_empty() {
+                return Err(OtherError("--algorithms exact quotas cannot be combined with --focus-query".into()));
+            }
             let algorithm_selection = AlgorithmQuerySelection {
                 pagerank: enable_algo_pagerank,
                 max_flow: enable_algo_max_flow,
@@ -460,6 +473,7 @@ async fn async_main(cli: Cli) -> BenchmarkResult<()> {
                 algorithm_selection,
                 query_profile,
                 focus_queries,
+                oltp_config,
             )
             .await?;
         }
@@ -529,6 +543,7 @@ async fn write_multi_run_results(
     create_directory_if_not_exists(&vendor_dir_str).await?;
 
     let meta = RunResultsMeta {
+        oltp_algorithms: archive_oltp_queries(&vendor_dir, queries_file).await?,
         vendor: vendor.to_string(),
         dataset: dataset.to_string(),
         queries_file: queries_file.to_string(),
@@ -672,11 +687,7 @@ fn remove_query_by_name(
 }
 
 fn is_timeout_error(err: &benchmark::error::BenchmarkError) -> bool {
-    matches!(
-        err,
-        benchmark::error::BenchmarkError::OtherError(message)
-            if message.to_ascii_lowercase().contains("timeout")
-    )
+    benchmark::algorithm_suite::is_timeout_message(&err.to_string())
 }
 
 fn validate_neo4j_phase1_capabilities(
@@ -892,12 +903,13 @@ struct PerQueryLatency {
 
 impl PerQueryLatency {
     fn new(catalog: Vec<QueryCatalogEntry>) -> BenchmarkResult<Self> {
-        let mut hists = Vec::with_capacity(catalog.len());
-        let mut totals = Vec::with_capacity(catalog.len());
-        let mut successes = Vec::with_capacity(catalog.len());
-        let mut failures = Vec::with_capacity(catalog.len());
-        let mut timeouts = Vec::with_capacity(catalog.len());
-        for _ in 0..catalog.len() {
+        let slots=catalog.iter().map(|entry|usize::from(entry.id)+1).max().unwrap_or(0);
+        let mut hists = Vec::with_capacity(slots);
+        let mut totals = Vec::with_capacity(slots);
+        let mut successes = Vec::with_capacity(slots);
+        let mut failures = Vec::with_capacity(slots);
+        let mut timeouts = Vec::with_capacity(slots);
+        for _ in 0..slots {
             hists.push(std::sync::Mutex::new(histogram::Histogram::new(7, 64)?));
             totals.push(std::sync::atomic::AtomicU64::new(0));
             successes.push(std::sync::atomic::AtomicU64::new(0));
@@ -944,6 +956,12 @@ impl PerQueryLatency {
         }
         if let Some(failure) = self.failures.get(idx) {
             failure.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn record_noop(&self,q_id:u16) {
+        if let Some(total)=self.totals.get(q_id as usize) {
+            total.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1510,7 +1528,7 @@ async fn run_falkor(
     let falkor: Falkor<Stopped> = benchmark::falkor::Falkor::new_with_endpoint(endpoint.clone());
 
     let queries_file = file_name.clone();
-    let (queries_metadata, mut queries) = read_queries(file_name).await?;
+    let (queries_metadata, queries) = read_queries(file_name).await?;
     validate_query_coverage_profile_support(Vendor::Falkor, queries_metadata.query_profile)?;
     let algorithm_presence = AlgorithmQueryPresence::from_queries(&queries);
     let fixture_presence = FixtureQueryPresence::from_queries(&queries);
@@ -1583,7 +1601,12 @@ async fn run_falkor(
     // Before running the workload, ensure the benchmark-critical indexes are present
     // and visible to FalkorDB so we avoid long-running queries due to missing indexes.
     falkor.wait_for_pokec_indexes_ready().await?;
-    falkor.ensure_friend_capacity_ready().await?;
+    if queries.iter().any(|q|q.live_algorithm && matches!(q.q_name.as_str(),ALGO_MSF_QUERY_NAME|ALGO_MAX_FLOW_QUERY_NAME)) {
+        let mut ready=falkor.client().await?;
+        ready.ensure_live_algorithm_inputs_ready(queries.iter().any(|q|q.live_algorithm && q.q_name==ALGO_MAX_FLOW_QUERY_NAME)).await?;
+    } else {
+        falkor.ensure_friend_capacity_ready().await?;
+    }
     if fixture_presence.has_any() {
         let mut capability_client = falkor.client().await?;
         let fixture_capabilities = capability_client.detect_fixture_capabilities().await?;
@@ -1597,17 +1620,12 @@ async fn run_falkor(
     if algorithm_presence.has_any_algorithm() {
         let capabilities = falkor.detect_algorithm_capabilities().await?;
         validate_falkor_phase1_capabilities(algorithm_presence, capabilities)?;
-
-        if algorithm_presence.harmonic && !capabilities.has_harmonic {
-            let removed = remove_query_by_name(&mut queries, ALGO_HARMONIC_QUERY_NAME);
-            if removed > 0 {
-                info!(
-                    "Skipping '{}' queries for FalkorDB because algo.HarmonicCentrality is unavailable",
-                    ALGO_HARMONIC_QUERY_NAME
-                );
-            }
-        }
     }
+    benchmark::algorithm_suite::preflight_queries(
+        endpoint.as_deref().unwrap_or("falkor://127.0.0.1:6379"),
+        "falkor",
+        &queries,
+    ).await?;
 
     info!(
         "graph has {} nodes and {} relations",
@@ -1771,6 +1789,14 @@ async fn run_multi(
         }
     } else {
         info!("run-multi: skipping internal graph load phase; expecting preloaded graphs to exist");
+    }
+
+    for plan in &deployment_plan {
+        benchmark::algorithm_suite::preflight_queries(&endpoint, &plan.graph_name, &queries).await?;
+        if queries.iter().any(|q|q.live_algorithm && matches!(q.q_name.as_str(),ALGO_MSF_QUERY_NAME|ALGO_MAX_FLOW_QUERY_NAME)) {
+            let mut ready=falkor.client_for_graph(&plan.graph_name).await?;
+            ready.ensure_live_algorithm_inputs_ready(queries.iter().any(|q|q.live_algorithm && q.q_name==ALGO_MAX_FLOW_QUERY_NAME)).await?;
+        }
     }
 
     let latency_hist = Arc::new(tokio::sync::Mutex::new(histogram::Histogram::new(7, 64)?));
@@ -2021,6 +2047,13 @@ async fn spawn_falkor_worker(
                                 info!("worker {} processed {} queries", worker_id, counter);
                             }
                         }
+                        Err(benchmark::error::BenchmarkError::AlgorithmNoOp(reason)) => {
+                            per_query.record_noop(prepared_query.payload.q_id);
+                            if let Some(per_query_size)=per_query_for_size.as_ref() {
+                                per_query_size.record_noop(prepared_query.payload.q_id);
+                            }
+                            info!("worker {} algorithm no-op: {}",worker_id,reason);
+                        }
                         Err(e) => {
                             FALKOR_ERROR_REQUESTS_DURATION_HISTOGRAM
                                 .observe(duration.as_secs_f64());
@@ -2172,6 +2205,25 @@ struct RunResultsMeta {
     total_failures: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     total_timeouts: Option<u64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    oltp_algorithms: Option<benchmark::oltp_workload::OltpAlgorithmMetadata>,
+}
+
+async fn archive_oltp_queries(
+    vendor_dir:&std::path::Path,
+    queries_file:&str,
+)->BenchmarkResult<Option<benchmark::oltp_workload::OltpAlgorithmMetadata>> {
+    let mut reader=BufReader::new(File::open(queries_file).await?);
+    let mut header=String::new();
+    reader.read_line(&mut header).await?;
+    let metadata:PrepareQueriesMetadata=serde_json::from_str(&header)?;
+    if metadata.oltp_algorithms.is_some() {
+        let archive=vendor_dir.join("queries.jsonl");
+        let source=tokio::fs::canonicalize(queries_file).await?;
+        let same=tokio::fs::canonicalize(&archive).await.map(|p|p==source).unwrap_or(false);
+        if !same {tokio::fs::copy(queries_file,archive).await?;}
+    }
+    Ok(metadata.oltp_algorithms)
 }
 
 fn system_time_epoch_secs(t: SystemTime) -> u64 {
@@ -2205,6 +2257,7 @@ async fn write_run_results(
     create_directory_if_not_exists(&vendor_dir_str).await?;
 
     let meta = RunResultsMeta {
+        oltp_algorithms: archive_oltp_queries(&vendor_dir, queries_file).await?,
         vendor: vendor.to_string(),
         dataset: dataset.to_string(),
         queries_file: queries_file.to_string(),
@@ -3253,6 +3306,8 @@ struct PrepareQueriesMetadata {
     query_profile: QueryCoverageProfile,
     #[serde(default)]
     catalog: Vec<QueryCatalogEntry>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    oltp_algorithms: Option<benchmark::oltp_workload::OltpAlgorithmMetadata>,
 }
 #[allow(clippy::too_many_arguments)]
 async fn prepare_queries(
@@ -3264,6 +3319,7 @@ async fn prepare_queries(
     algorithm_selection: AlgorithmQuerySelection,
     query_profile: QueryCoverageProfile,
     focus_queries: Vec<FocusedQuery>,
+    oltp_config: Option<benchmark::oltp_workload::OltpAlgorithmConfig>,
 ) -> BenchmarkResult<()> {
     if vendor == Vendor::Postgres {
         return prepare_postgres_queries(
@@ -3317,9 +3373,27 @@ async fn prepare_queries(
         vertices,
         edges,
         flavour,
-        algorithm_selection,
+        if oltp_config.is_some() { AlgorithmQuerySelection::default() } else { algorithm_selection },
         query_profile,
     );
+    if let Some(config)=oltp_config {
+        let workload=queries_repository.oltp_queries(size,write_ratio,config)?;
+        let metadata=PrepareQueriesMetadata {
+            size,dataset,query_profile,catalog:workload.catalog,
+            oltp_algorithms:Some(workload.metadata),
+        };
+        let file=File::create(file_name).await?;
+        let mut writer=BufWriter::new(file);
+        writer.write_all(serde_json::to_string(&metadata)?.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        for query in workload.queries {
+            // Canonical object-key ordering makes regenerated workload archives reproducible.
+            writer.write_all(benchmark::oltp_workload::canonical_query_json(&query)?.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+        }
+        writer.flush().await?;
+        return Ok(());
+    }
     let mut catalog = queries_repository.catalog();
     let focused_names = focused_query_names(&focus_queries);
     if !focused_names.is_empty() {
@@ -3328,6 +3402,7 @@ async fn prepare_queries(
 
     if focused_names.is_empty() {
         let metadata = PrepareQueriesMetadata {
+            oltp_algorithms: None,
             size,
             dataset,
             query_profile,
@@ -3368,6 +3443,8 @@ async fn prepare_queries(
         }
 
         let metadata = PrepareQueriesMetadata {
+
+            oltp_algorithms: None,
             size,
             dataset,
             query_profile,
@@ -3441,6 +3518,8 @@ async fn prepare_postgres_queries(
     let catalog = queries_repository.catalog();
 
     let metadata = PrepareQueriesMetadata {
+
+        oltp_algorithms: None,
         size,
         dataset,
         query_profile,
@@ -3561,6 +3640,8 @@ async fn prepare_mongo_queries(
     let catalog = queries_repository.catalog();
 
     let metadata = PrepareQueriesMetadata {
+
+        oltp_algorithms: None,
         size,
         dataset,
         query_profile,
@@ -3667,6 +3748,8 @@ async fn prepare_tigergraph_queries(
     let catalog = queries_repository.catalog();
 
     let metadata = PrepareQueriesMetadata {
+
+        oltp_algorithms: None,
         size,
         dataset,
         query_profile,

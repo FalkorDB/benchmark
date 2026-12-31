@@ -164,6 +164,15 @@ ui-smoke:
     npx playwright test tests/tests/ci-smoke.spec.ts --project=chromium --retries=0 --workers=1 --reporter=dot
 
 # === Benchmarks (helper-script wrappers) =====================================
+# Run the opt-in native algorithm lane; always supply endpoint and results directory.
+algorithms *args:
+    cargo run --bin benchmark -- algorithms "$@"
+
+# Test normal OLTP and standalone wrapper argument/safety controls (no live databases).
+test-algorithm-wrappers:
+    bash scripts/test_algorithm_suite_wrappers.sh
+    bash scripts/test_oltp_algorithm_options.sh
+
 # Thin pass-throughs to scripts/. Configure via env vars (see the README and each script's
 # header), e.g. `RUN_NEO4J=0 QUERIES_COUNT=25000 just bench-small`.
 
@@ -185,8 +194,8 @@ bench-large:
 check: fmt clippy build
 
 # Must be green before declaring a task done.
-# Every Rust CI gate, in the same order CI runs them: build, clippy, test.
-ci: build clippy test
+# Every Rust CI gate, plus non-destructive wrapper checks, in CI order.
+ci: build clippy test test-algorithm-wrappers
 
 # === Housekeeping ============================================================
 

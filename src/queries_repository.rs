@@ -18,6 +18,8 @@ pub enum Flavour {
     Memgraph,
 }
 
+fn is_false(value: &bool) -> bool { !*value }
+
 pub const NEO4J_ALGORITHM_GRAPH_NAME: &str = "benchmark_algo_graph";
 const ALGORITHM_QUERY_TARGET_RATIO_PER_QUERY: f32 = 0.01;
 const ALGORITHM_QUERY_NAMES: [&str; 4] = [
@@ -319,9 +321,71 @@ impl RandomUtil<'_> {
 }
 pub struct UsersQueriesRepository {
     queries_repository: QueriesRepository,
+    flavour: Flavour,
+    vertices: i32,
 }
 
 impl UsersQueriesRepository {
+    /// Exact native quotas with the SAME PreparedQuery scheduler/worker contract as OLTP.
+    pub fn oltp_queries(
+        self,
+        count: usize,
+        write_ratio: f32,
+        config: crate::oltp_workload::OltpAlgorithmConfig,
+    ) -> crate::error::BenchmarkResult<crate::oltp_workload::GeneratedOltpWorkload> {
+        use crate::error::BenchmarkError::OtherError;
+        use crate::oltp_algorithm_queries::{is_oltp_algorithm_query, query_name};
+        use crate::oltp_workload::{GeneratedOltpWorkload, OltpAlgorithmMetadata};
+        use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+        if self.flavour != Flavour::FalkorDB || self.vertices < 2 {
+            return Err(OtherError("Native OLTP algorithms require FalkorDB and at least two seed IDs".into()));
+        }
+        let (each, writes, reads) = config.quotas(count, write_ratio)?;
+        let repo = &self.queries_repository;
+        let incidental = ["shortest_path", "shortest_path_with_filter", "all_shortest_paths_len"];
+        let ordinary:Vec<_> = repo.read_query_names.iter()
+            .filter(|name| !is_oltp_algorithm_query(name) && !incidental.contains(&name.as_str())).collect();
+        if ordinary.is_empty() || repo.write_query_names.is_empty() {
+            return Err(OtherError("OLTP workload requires ordinary read and write query pools".into()));
+        }
+        let mut catalog:Vec<_> = repo.catalog.iter()
+            .filter(|entry| !is_oltp_algorithm_query(&entry.name) && !incidental.contains(&entry.name.as_str()))
+            .cloned().collect();
+        let maximum = repo.catalog.iter().map(|e|e.id).max().unwrap_or(0);
+        let mut rng = StdRng::seed_from_u64(config.seed);
+        let mut queries = Vec::with_capacity(count);
+        let mut planned = std::collections::BTreeMap::new();
+        for algorithm in &config.algorithms {
+            let name=query_name(algorithm).ok_or_else(||OtherError(format!("Unknown algorithm {algorithm}")))?;
+            let offset=crate::algorithm_catalog::registry().iter().position(|a|a.id==algorithm)
+                .ok_or_else(||OtherError(format!("Unknown algorithm {algorithm}")))? as u16;
+            let id=repo.name_to_id.get(name).copied().unwrap_or(maximum+1+offset);
+            catalog.push(QueryCatalogEntry{id,name:name.into(),q_type:QueryType::Read});
+            planned.insert(name.to_string(),each);
+            for _ in 0..each {
+                let seed_id=rng.random_range(1..=self.vertices);
+                let sampling_seed=rng.random_range(1..i32::MAX);
+                let query=crate::oltp_algorithm_queries::query(algorithm,seed_id,sampling_seed).map_err(OtherError)?;
+                let mut prepared=PreparedQuery::new(id,name.into(),QueryType::Read,query);
+                prepared.live_algorithm=true;
+                queries.push(prepared);
+            }
+        }
+        for (amount,names,write) in [(writes,repo.write_query_names.iter().collect::<Vec<_>>(),true),(reads,ordinary,false)] {
+            for _ in 0..amount {
+                let name=names[rng.random_range(0..names.len())];
+                let generator=if write {&repo.write_queries[name]} else {&repo.read_queries[name]};
+                let query=(generator.generator)(&mut rng);
+                queries.push(PreparedQuery::new(repo.name_to_id[name],name.clone(),generator.query_type,query));
+            }
+        }
+        queries.shuffle(&mut rng);
+        Ok(GeneratedOltpWorkload{catalog,queries,metadata:OltpAlgorithmMetadata {
+            config,planned_by_query:planned,write_requests:writes,ordinary_read_requests:reads,
+            excludes_incidental_sppaths:true,execution:"shared OLTP scheduler and worker pool".into(),
+        }})
+    }
+
     pub fn catalog(&self) -> Vec<QueryCatalogEntry> {
         self.queries_repository.catalog()
     }
@@ -1172,7 +1236,7 @@ impl UsersQueriesRepository {
 
         let queries_repository = queries_builder.build();
 
-        UsersQueriesRepository { queries_repository }
+        UsersQueriesRepository { queries_repository, flavour, vertices }
     }
 }
 
@@ -1185,6 +1249,9 @@ pub struct PreparedQuery {
     pub query: Query,
     pub cypher: String,
     pub bolt: Bolt,
+    /// V1 live-graph scalar result contract, absent on historical workload files.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub live_algorithm: bool,
 }
 
 impl PreparedQuery {
@@ -1203,6 +1270,7 @@ impl PreparedQuery {
             query,
             cypher,
             bolt,
+            live_algorithm: false,
         }
     }
 }
@@ -1210,6 +1278,50 @@ impl PreparedQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn native_config()->crate::oltp_workload::OltpAlgorithmConfig {
+        crate::oltp_workload::OltpAlgorithmOptions{algorithms:Some("all".into()),..Default::default()}
+            .resolve().unwrap().unwrap()
+    }
+
+    #[test]
+    fn native_oltp_has_exact_20k_quotas_and_no_hidden_algorithms() {
+        let repo=UsersQueriesRepository::new(100_000,1_768_515,Flavour::FalkorDB,AlgorithmQuerySelection::default(),QueryCoverageProfile::Baseline);
+        let workload=repo.oltp_queries(20_000,0.05,native_config()).unwrap();
+        assert_eq!(workload.queries.len(),20_000);
+        assert_eq!(workload.queries.iter().filter(|q|q.q_type==QueryType::Write).count(),1000);
+        assert_eq!(workload.queries.iter().filter(|q|q.live_algorithm).count(),500);
+        for name in crate::oltp_algorithm_queries::all_query_names() {
+            assert_eq!(workload.queries.iter().filter(|q|q.q_name==*name).count(),50);
+        }
+        for query in &workload.queries {
+            assert!(workload.catalog.iter().any(|entry|entry.id==query.q_id && entry.name==query.q_name));
+            if !query.live_algorithm {assert!(!query.query.text.contains("algo."));}
+        }
+        let ids:std::collections::HashSet<_>=workload.catalog.iter().map(|entry|entry.id).collect();
+        assert_eq!(ids.len(),workload.catalog.len());
+        assert!(workload.metadata.excludes_incidental_sppaths);
+    }
+
+    #[test]
+    fn native_oltp_seed_reproduces_order_and_bindings_and_preserves_replay() {
+        let generate=|seed| {
+            let mut c=native_config();c.seed=seed;
+            UsersQueriesRepository::new(100,1000,Flavour::FalkorDB,AlgorithmQuerySelection::default(),QueryCoverageProfile::ExtendedCore)
+                .oltp_queries(1000,0.1,c).unwrap()
+        };
+        let a=generate(42);let b=generate(42);let c=generate(43);
+        assert_eq!(serde_json::to_value(&a.queries).unwrap(),serde_json::to_value(&b.queries).unwrap());
+        for (left,right) in a.queries.iter().zip(&b.queries) {
+            assert_eq!(crate::oltp_workload::canonical_query_json(left).unwrap(),crate::oltp_workload::canonical_query_json(right).unwrap());
+        }
+        assert_ne!(serde_json::to_value(&a.queries).unwrap(),serde_json::to_value(&c.queries).unwrap());
+        let mut old=serde_json::to_value(&a.queries[0]).unwrap();
+        old.as_object_mut().unwrap().remove("live_algorithm");
+        assert!(!serde_json::from_value::<PreparedQuery>(old).unwrap().live_algorithm);
+        let repo=UsersQueriesRepository::new(100,1000,Flavour::Neo4j,AlgorithmQuerySelection::default(),QueryCoverageProfile::Baseline);
+        assert!(repo.oltp_queries(1000,0.05,native_config()).is_err());
+    }
 
     #[test]
     fn test_query_generator() {

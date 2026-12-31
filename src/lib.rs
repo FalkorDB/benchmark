@@ -15,6 +15,8 @@ use prometheus::IntGauge;
 use prometheus::IntGaugeVec;
 
 pub mod cli;
+pub mod algorithm_catalog;
+pub mod algorithm_suite;
 pub mod data_prep;
 pub mod error;
 pub mod falkor;
@@ -37,6 +39,8 @@ pub mod prometheus_endpoint;
 pub mod prometheus_metrics;
 pub mod queries_repository;
 pub mod query;
+pub mod oltp_workload;
+pub mod oltp_algorithm_queries;
 pub mod scenario;
 pub mod scheduler;
 pub mod sql_query;
@@ -54,6 +58,11 @@ mod doc_examples;
 pub(crate) const REDIS_DATA_DIR: &str = "./redis-data";
 
 lazy_static! {
+    pub static ref BENCHMARK_ALGORITHM_OUTCOMES_TOTAL: CounterVec = register_counter_vec!(
+        "benchmark_algorithm_outcomes_total",
+        "Native live OLTP algorithm outcomes, including seedless and empty graph no-ops",
+        &["vendor","query","outcome"]
+    ).unwrap();
     pub static ref OPERATION_COUNTER: CounterVec = register_counter_vec!(
         "operations_total",
         "Total number of operations processed",

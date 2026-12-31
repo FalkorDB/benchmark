@@ -23,12 +23,13 @@ impl Query {
 
     pub fn to_bolt(&self) -> (String, Vec<(String, QueryParam)>) {
         let query = self.text.clone();
-        let params: Vec<(String, QueryParam)> = self
+        let mut params: Vec<(String, QueryParam)> = self
             .params
             .clone()
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
+        params.sort_by(|a,b|a.0.cmp(&b.0));
         (query, params)
     }
     pub fn to_bolt_struct(&self) -> Bolt {
