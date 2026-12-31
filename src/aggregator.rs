@@ -1645,6 +1645,27 @@ fn quantile_u64(
 }
 
 #[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_microsecond_metrics_become_millisecond_summary_fields() {
+        let metrics = MetricsIndex::from_prometheus_text(
+            "falkordb_telemetry_wait_us{query=\"example\"} 1250\n\
+falkordb_telemetry_exec_us{query=\"example\"} 340715\n\
+falkordb_telemetry_report_us{query=\"example\"} 108\n",
+        )
+        .unwrap();
+        let telemetry = metrics.telemetry_for_type(Vendor::Falkor);
+        let json = serde_json::to_value(&telemetry["example"]).unwrap();
+        assert_eq!(json["wait-ms"], 1.25);
+        assert_eq!(json["exec-ms"], 340.715);
+        assert_eq!(json["report-ms"], 0.108);
+        assert!(metrics.telemetry_for_type(Vendor::Neo4j).is_empty());
+    }
+}
+
+#[cfg(test)]
 mod memory_format_tests {
     use super::*;
 
