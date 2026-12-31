@@ -1,6 +1,45 @@
 # Query Explanations & Full Query Reference
 This document references the complete query universe produced by `UsersQueriesRepository` in `src/queries_repository.rs`, including baseline, `extended-core` (a.k.a. `extended_core`), and `fixture-dependent` profile additions.
 
+## Dedicated native algorithm lane
+The opt-in `benchmark algorithms` lane is separate from this legacy generator.
+Its authoritative, serialized case templates and validators live in
+`src/algorithm_catalog.rs`, with fixture snapshots in `fixtures/algorithms/`.
+See [standalone diagnostic controls](readme.md#standalone-native-algorithm-correctness-and-isolated-checks).
+It covers BFS, SPpaths, SSpaths, MSF, PageRank, betweenness, harmonic centrality,
+WCC, CDLP, and max-flow; A-star is excluded.
+
+Correctness cases use uniquely named graphs with `AlgoNode`/`ALGO_LINK` and
+explicitly excluded labels/types. Performance cases use `User`/`Friend`,
+known-existing reachable seeds, bounded path procedures and fully consumed
+global summaries. Optional synthetic weights/costs are independent of capacities.
+Returned counts for global algorithms must equal the actual eligible node count.
+Approximate/iterative/nondeterministic families have separate validation contracts.
+No cross-engine equivalence or dashboard publication is implied by this lane.
+
+## Native algorithms in normal OLTP
+The normal `generate-queries --algorithms all` / `run` path integrates all ten
+families into the existing shared multi-worker workload and comparison reports.
+Templates and scalar result contracts are in `src/oltp_algorithm_queries.rs`;
+selection, exact quotas and seed metadata are in `src/oltp_workload.rs`.
+See [normal OLTP operation](readme.md#algorithms-in-the-main-multi-worker-oltp-workload).
+
+The four original `algo_*` query names remain, with new names
+`algo_bfs_summary`, `algo_sppaths_summary`, `algo_sspaths_summary`,
+`algo_betweenness_summary`, `algo_wcc_summary` and `algo_cdlp_summary`.
+Newly generated requests carry `live_algorithm:true`, enabling statement-local
+shape validation without snapshot assumptions. Historical workload files are unchanged.
+Seeded templates lead with `seed_count=1`; no seed/pair produces a separately
+counted no-op. They limit live bindings despite duplicate IDs and preserve empty
+path/BFS results through subqueries. Weighted algorithms need only the capacities
+already maintained by the normal OLTP writes.
+
+`--algorithm-ratio-per-algorithm 0.0025` assigns 0.25% of all requests to each
+selected family. The ordinary SPpaths-based shortest-path families are removed
+from this quota-mode pool to avoid unbudgeted additional algorithm calls. All other
+normal OLTP read/write generators remain in use; no simplified point-read/write
+replacement workload or separate worker lane is involved.
+
 ## Dataset assumptions
 - Primary label: `:User`
 - Primary relationship: `:Friend`
@@ -75,11 +114,19 @@ This document references the complete query universe produced by `UsersQueriesRe
 - `indexed_in_list_predicate` (read): `IN [...]` predicate index shape.
 - `entity_path_introspection` (read): path/entity introspection (`labels`, `type`, `properties`, `nodes`, `relationships`, `length`).
 
-### Optional algorithm queries (enabled by default, can be toggled off)
+### Legacy optional algorithm queries (CLI defaults on; wrapper defaults off)
 - `algo_pagerank_summary` (read): page-rank score sample.
 - `algo_max_flow_single_pair` (read): max-flow between two users using `bench_capacity`.
 - `algo_msf_summary` (read): spanning-forest style edge/weight summary.
 - `algo_harmonic_summary` (read): harmonic centrality summary stats.
+
+The legacy generator assigns approximately 1% of **all** requests to each enabled
+algorithm family (four enabled families means about 4% overall); shortest-path
+families may additionally call SPpaths outside that budget. Normal OLTP
+`--algorithms` selection instead uses exact per-family quotas; the standalone
+mixed diagnostic suite uses a combined algorithm quota. Legacy PageRank `LIMIT 1`
+does not avoid global computation, and legacy harmonic uses approximate HLL scores.
+Historical templates below are preserved for replay, not used as new suite oracles.
 
 ### Extended-core additions
 - `temporal_spatial_roundtrip` (read): temporal + spatial scalar-function roundtrip.

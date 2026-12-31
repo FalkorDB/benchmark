@@ -797,6 +797,26 @@ pub struct FalkorBenchmarkClient {
 }
 
 impl FalkorBenchmarkClient {
+    /// Check inputs before timing; existing OLTP MERGE/update statements preserve them.
+    pub async fn ensure_live_algorithm_inputs_ready(&mut self,needs_flow:bool)->BenchmarkResult<()> {
+        self.ensure_friend_capacity_ready().await?;
+        let invalid=self.query_single_i64(
+            "MATCH ()-[r:Friend]->() WHERE r.bench_capacity IS NULL OR r.bench_capacity <= 0 RETURN count(r)"
+        ).await?;
+        if invalid>0 {
+            return Err(OtherError(format!("Live algorithms require positive Friend.bench_capacity; {invalid} invalid edges")));
+        }
+        if needs_flow {
+            let parallel=self.query_single_i64(
+                "MATCH (s:User)-[r:Friend]->(t:User) WITH s,t,count(r) AS edge_count WHERE edge_count > 1 RETURN count(*)"
+            ).await?;
+            if parallel>0 {
+                return Err(OtherError("algo.maxFlow requires a simple Friend graph (no parallel directed edges); normal OLTP MERGE writes preserve this invariant".into()));
+            }
+        }
+        Ok(())
+    }
+
     async fn run_query_no_results(
         &mut self,
         q: &str,
@@ -806,7 +826,7 @@ impl FalkorBenchmarkClient {
         // Consume results (for completeness; most CREATE queries return no rows)
         let mut data = res.data;
         while let Some(row) = data.next().await {
-            let _ = black_box(row);
+            let _ = black_box(row?);
         }
         Ok(())
     }
@@ -1417,7 +1437,37 @@ RETURN
         OPERATION_COUNTER
             .with_label_values(&["falkor", worker_id, "", q_name, "", ""])
             .inc();
+        if msg.payload.live_algorithm {
+            return Self::read_live_algorithm_reply(worker_id,q_name,falkor_result,timeout).await;
+        }
         Self::read_reply(worker_id, q_name, query, falkor_result).await
+    }
+
+    async fn read_live_algorithm_reply(
+        worker_id:&str,
+        name:&str,
+        reply:Result<FalkorResult<QueryResult<RowStream>>,Elapsed>,
+        timeout:Duration,
+    )->BenchmarkResult<()> {
+        use crate::oltp_workload::LiveAlgorithmOutcome;
+        let result:BenchmarkResult<LiveAlgorithmOutcome>=async {
+            let result=reply.map_err(|e|OtherError(format!("Client deadline elapsed: {e}")))??;
+            tokio::time::timeout(timeout,consume_live_algorithm_rows(name,result.data)).await
+                .map_err(|e|OtherError(format!("Client deadline elapsed consuming algorithm rows: {e}")))?
+        }.await;
+        let label=match &result {
+            Ok(outcome)=>outcome.label(),
+            Err(e) if crate::algorithm_suite::is_timeout_message(&e.to_string())=>"timeout",
+            Err(_)=>"error",
+        };
+        crate::BENCHMARK_ALGORITHM_OUTCOMES_TOTAL.with_label_values(&["falkor",name,label]).inc();
+        if result.is_err() {
+            OPERATION_ERROR_COUNTER.with_label_values(&["falkor",worker_id,"",name,"",""]).inc();
+        }
+        match result? {
+            LiveAlgorithmOutcome::Executed=>Ok(()),
+            outcome=>Err(crate::error::BenchmarkError::AlgorithmNoOp(format!("{name}: {}",outcome.label()))),
+        }
     }
 
     // #[instrument(skip(self), fields(query = %query, query_name = %query_name))]
@@ -1491,42 +1541,13 @@ RETURN
         let timeout = self.query_timeout_guard;
         let falkor_result = tokio::time::timeout(timeout, falkor_result).await;
 
-        match falkor_result {
-            Ok(falkor_result) => match falkor_result {
-                Ok(query_result) => {
-                    let mut data = query_result.data;
-                    while let Some(row) = data.next().await {
-                        let _ = black_box(row);
-                    }
-                    Ok(())
-                }
-                Err(e) => {
-                    let error_str = format!("{:?}", e);
-                    if error_str.contains("already indexed") {
-                        info!("Index already exists for query '{}', continuing", query);
-                        Ok(())
-                    } else {
-                        let error_type = std::any::type_name_of_val(&e);
-                        error!("Error executing query: {}, the error is: {:?}", query, e);
-                        Err(OtherError(format!(
-                            "Error (type {}) executing query: {}, the error is: {:?}",
-                            error_type, query, e
-                        )))
-                    }
-                }
-            },
-            Err(e) => {
-                OPERATION_ERROR_COUNTER
-                    .with_label_values(&["falkor", spawn_id, "", query_name, "", ""])
-                    .inc();
-                let error_type = std::any::type_name_of_val(&e);
-                error!("Error executing query: {}, the error is: {:?}", query, e);
-                Err(OtherError(format!(
-                    "Error (type {}) executing query: {}, the error is: {:?}",
-                    error_type, query, e
-                )))
+        if let Ok(Err(e)) = &falkor_result {
+            if e.to_string().contains("already indexed") {
+                info!("Index already exists for query '{}', continuing", query);
+                return Ok(());
             }
         }
+        Self::read_reply(spawn_id, query_name, query, falkor_result).await
     }
 
     async fn read_reply(
@@ -1535,14 +1556,16 @@ RETURN
         query: &str,
         reply: Result<FalkorResult<QueryResult<RowStream>>, Elapsed>,
     ) -> BenchmarkResult<()> {
-        match reply {
+        let result = match reply {
             Ok(falkor_result) => match falkor_result {
                 Ok(query_result) => {
-                    let mut data = query_result.data;
-                    while let Some(row) = data.next().await {
-                        let _ = black_box(row);
+                    let timeout = resolve_falkor_benchmark_query_timeout_guard(
+                        resolve_falkor_benchmark_query_timeout_ms(),
+                    );
+                    match tokio::time::timeout(timeout, consume_rows(query_result.data)).await {
+                        Ok(result) => result,
+                        Err(e) => Err(OtherError(format!("Client deadline elapsed consuming rows: {e}"))),
                     }
-                    Ok(())
                 }
                 Err(e) => {
                     let error_type = std::any::type_name_of_val(&e);
@@ -1554,19 +1577,47 @@ RETURN
                 }
             },
 
-            Err(e) => {
-                OPERATION_ERROR_COUNTER
-                    .with_label_values(&["falkor", spawn_id, "", query_name, "", ""])
-                    .inc();
-                let error_type = std::any::type_name_of_val(&e);
-                error!("Error executing query: {}, the error is: {:?}", query, e);
-                Err(OtherError(format!(
-                    "Error (type {}) executing query: {}, the error is: {:?}",
-                    error_type, query, e
-                )))
-            }
+            Err(e) => Err(OtherError(format!("Client deadline elapsed: {e}"))),
+        };
+        if result.is_err() {
+            OPERATION_ERROR_COUNTER
+                .with_label_values(&["falkor", spawn_id, "", query_name, "", ""])
+                .inc();
         }
+        result
     }
+}
+
+async fn consume_rows<T, E: std::fmt::Display>(
+    mut rows: impl futures::Stream<Item = Result<T, E>> + Unpin,
+) -> BenchmarkResult<()> {
+    while let Some(row) = rows.next().await {
+        let value = row.map_err(|e| OtherError(format!("Failed to decode result row: {e}")))?;
+        let _ = black_box(value);
+    }
+    Ok(())
+}
+
+async fn consume_live_algorithm_rows(
+    name:&str,
+    mut rows:impl futures::Stream<Item=FalkorResult<falkordb::Row>>+Unpin,
+)->BenchmarkResult<crate::oltp_workload::LiveAlgorithmOutcome> {
+    let mut values=Vec::new();
+    while let Some(row)=rows.next().await {
+        let row=row?;
+        let mut cells=Vec::with_capacity(row.len());
+        for value in row.into_values() {
+            cells.push(match value {
+                falkordb::FalkorValue::I64(n)=>serde_json::json!(n),
+                falkordb::FalkorValue::F64(n) if n.is_finite()=>serde_json::json!(n),
+                falkordb::FalkorValue::None=>serde_json::Value::Null,
+                _=>return Err(OtherError(format!("{name}: invalid scalar algorithm result"))),
+            });
+        }
+        values.push(cells);
+        if values.len()>1 {return Err(OtherError(format!("{name}: multiple compact summaries")));}
+    }
+    crate::oltp_workload::validate_live_result(name,&values).map_err(OtherError)
 }
 
 #[cfg(test)]
@@ -1574,6 +1625,55 @@ mod memory_layer_tests {
     use super::*;
     use redis::Value;
 
+    #[tokio::test]
+    async fn live_algorithm_scalar_rows_are_validated_and_noops_are_distinct() {
+        use falkordb::{FalkorValue as V,Row};
+        use crate::oltp_workload::LiveAlgorithmOutcome as O;
+        let row=|values:Vec<V>|Row::from_iter(values.into_iter().enumerate().map(|(i,v)|(format!("c{i}"),v)));
+        let valid=row(vec![V::I64(1),V::I64(0),V::I64(0)]);
+        assert_eq!(consume_live_algorithm_rows("algo_bfs_summary",futures::stream::iter(vec![Ok(valid.clone())])).await.unwrap(),O::Executed);
+        assert_eq!(consume_live_algorithm_rows("algo_bfs_summary",futures::stream::empty()).await.unwrap(),O::Seedless);
+        for invalid in [row(vec![V::I64(1)]),row(vec![V::I64(1),V::F64(f64::NAN),V::I64(1)]),row(vec![V::I64(1),V::String("wrong".into()),V::I64(1)])] {
+            assert!(consume_live_algorithm_rows("algo_bfs_summary",futures::stream::iter(vec![Ok(invalid)])).await.is_err());
+        }
+        assert!(consume_live_algorithm_rows("algo_bfs_summary",futures::stream::iter(vec![Ok(valid.clone()),Ok(valid)])).await.is_err());
+        assert!(consume_live_algorithm_rows("algo_bfs_summary",futures::stream::iter(vec![Err(falkordb::FalkorDBError::ParsingError("bad row".into()))])).await.is_err());
+        let nullable=row(vec![V::I64(1),V::I64(0),V::None]);
+        assert_eq!(consume_live_algorithm_rows("algo_sspaths_summary",futures::stream::iter(vec![Ok(nullable)])).await.unwrap(),O::Executed);
+    }
+
+    #[tokio::test]
+    async fn live_algorithm_errors_and_timeouts_count_as_failures() {
+        let counter=OPERATION_ERROR_COUNTER.with_label_values(&["falkor","live-counter-test","","algo_bfs_summary","",""]);
+        let before=counter.get();
+        let error=Ok(Err(falkordb::FalkorDBError::RedisError("bad query".into())));
+        assert!(FalkorBenchmarkClient::read_live_algorithm_reply("live-counter-test","algo_bfs_summary",error,Duration::from_secs(1)).await.is_err());
+        let elapsed=tokio::time::timeout(Duration::ZERO,std::future::pending::<()>()).await.unwrap_err();
+        assert!(FalkorBenchmarkClient::read_live_algorithm_reply("live-counter-test","algo_bfs_summary",Err(elapsed),Duration::from_secs(1)).await.is_err());
+        assert_eq!(counter.get(),before+2.0);
+    }
+
+    #[tokio::test]
+    async fn engine_errors_and_deadlines_increment_failure_counter_once() {
+        let name="row-reply-counter-regression";
+        let counter=OPERATION_ERROR_COUNTER.with_label_values(&["falkor","test","",name,"",""]);
+        let before=counter.get();
+        let reply=Ok(Err(falkordb::FalkorDBError::RedisError("rejected".into())));
+        assert!(FalkorBenchmarkClient::read_reply("test",name,"RETURN 1",reply).await.is_err());
+        assert_eq!(counter.get(),before+1.0);
+        let elapsed=tokio::time::timeout(Duration::ZERO,std::future::pending::<()>()).await.unwrap_err();
+        assert!(FalkorBenchmarkClient::read_reply("test",name,"RETURN 1",Err(elapsed)).await.is_err());
+        assert_eq!(counter.get(),before+2.0);
+    }
+
+    #[tokio::test]
+    async fn streamed_errors_are_not_successes() {
+        let rows = futures::stream::iter(vec![Ok(1), Err("invalid row")]);
+        assert!(consume_rows(rows).await.unwrap_err().to_string().contains("invalid row"));
+        assert!(consume_rows(futures::stream::iter(vec![Ok::<_, &str>(1)])).await.is_ok());
+        // Empty responses remain legitimate for writes; suite read validators enforce cardinality.
+        assert!(consume_rows(futures::stream::empty::<Result<i64, &str>>()).await.is_ok());
+    }
     #[test]
     fn parse_docker_mem_usage_units() {
         assert_eq!(

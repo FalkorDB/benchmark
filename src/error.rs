@@ -4,6 +4,8 @@ use falkordb::FalkorDBError;
 pub type BenchmarkResult<T> = Result<T, BenchmarkError>;
 #[derive(thiserror::Error, Debug)]
 pub enum BenchmarkError {
+    #[error("Algorithm request had no eligible live input: {0}")]
+    AlgorithmNoOp(String),
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
     #[error("Failed to start Neo4j: {0} {1}")]

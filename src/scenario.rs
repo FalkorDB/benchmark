@@ -78,7 +78,7 @@ impl Spec<'_> {
             (Name::Users, Size::Small) => Spec {
                 name: Name::Users,
                 size: Size::Small,
-                vertices: 10000, // max user id 9998 min user id 1
+                vertices: 10000, // pristine small CSV: contiguous user IDs 1..=10000
                 edges: 121716,
                 vendor,
                 data_url: "https://s3.eu-west-1.amazonaws.com/deps.memgraph.io/dataset/pokec/benchmark/pokec_small_import.cypher",

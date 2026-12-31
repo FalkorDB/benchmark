@@ -152,6 +152,15 @@ pub fn spawn_falkor_telemetry_collector(
     redis_url: String,
     query_map: HashMap<String, String>,
 ) -> JoinHandle<()> {
+    spawn_graph_telemetry_collector(redis_url, "falkor".into(), query_map)
+}
+
+/// Graph-aware collector; the legacy entry point retains its original default graph.
+pub fn spawn_graph_telemetry_collector(
+    redis_url: String,
+    graph_name: String,
+    query_map: HashMap<String, String>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let client = match redis::Client::open(redis_url.as_str()) {
             Ok(c) => c,
@@ -171,7 +180,7 @@ pub fn spawn_falkor_telemetry_collector(
 
         let mut agg: HashMap<String, TelemetryAggregate> = HashMap::new();
         let mut last_id = String::from("$");
-        let stream_key = String::from("telemetry{falkor}");
+        let stream_key = format!("telemetry{{{graph_name}}}");
         let flush_interval = Duration::from_secs(5);
         let mut last_flush = tokio::time::Instant::now();
 

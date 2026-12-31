@@ -25,6 +25,11 @@ pub enum FocusedQuery {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    #[command(about = "Validate and benchmark native FalkorDB algorithms on explicitly scoped graphs")]
+    Algorithms {
+        #[command(flatten)]
+        options: crate::algorithm_suite::AlgorithmOptions,
+    },
     #[command(arg_required_else_help = true)]
     GenerateAutoComplete { shell: Shell },
     #[command(arg_required_else_help = true)]
@@ -80,6 +85,8 @@ pub enum Commands {
         about = "generate a set of queries and store them in a file to be used with the run command"
     )]
     GenerateQueries {
+        #[command(flatten)]
+        oltp_algorithms: crate::oltp_workload::OltpAlgorithmOptions,
         #[arg(short, long, value_enum)]
         vendor: Vendor,
         #[arg(short, long, value_enum)]

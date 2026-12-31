@@ -26,7 +26,7 @@ Key recipes:
 | Recipe | Purpose |
 | --- | --- |
 | `just check` | Fast pre-commit loop for Rust: `fmt clippy build`. |
-| `just ci` | Every Rust CI gate, in the same order CI runs them: `build clippy test`. |
+| `just ci` | Every Rust CI gate plus wrapper safety tests: `build clippy test test-algorithm-wrappers`. |
 | `just clippy` | Strict clippy, warnings denied, scoped to the `benchmark` package (the `clippy` CI gate). |
 | `just build` | Build all targets/features (the `build` CI gate). |
 | `just test` | Unit + integration tests (the `test` CI gate). Also compiles the Markdown Rust examples as doctests (see `src/doc_examples.rs`). |
@@ -42,6 +42,8 @@ Key recipes:
 | `just ui-lint` / `just ui-build` | Lint / production-build the dashboard. |
 | `just ui-smoke` | The Playwright CI smoke test (the `Playwright Tests` gate). |
 | `just bench-small` / `bench-medium` / `bench-large` | Run the dataset benchmark pipelines in `scripts/`. |
+| `just algorithms <args>` | Opt-in native FalkorDB algorithm suite; requires endpoint and results directory. |
+| `just test-algorithm-wrappers` | Mocked normal OLTP and standalone wrapper safety/argument tests; no live database operations. |
 
 Each **CI job only adds environment setup (protobuf / Node / coverage tooling) then installs
 `just` and runs one recipe per check step** — so whatever CI checks, you can reproduce locally with

@@ -3,6 +3,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 
+# Opt-in algorithm suite path (no wipes / multi-engine work). See algorithm_suite.sh.
+# shellcheck source=algorithm_suite.sh
+source "${SCRIPT_DIR}/algorithm_suite.sh"
+algorithm_suite_maybe_run_and_exit "large" || true
+
 # Large dataset benchmark runner.
 #
 # This script never prints passwords. Provide credentials via env vars or it will prompt
@@ -45,12 +50,26 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 #  ENABLE_ALGO_MAX_FLOW (default: 0)
 #  ENABLE_ALGO_MSF (default: 0)
 #  ENABLE_ALGO_HARMONIC (default: 0)
+#  ALGORITHMS (default: empty = legacy flags; all or comma-separated native family ids)
+#    bfs,sppaths,sspaths,msf,pagerank,betweenness,harmonic,wcc,cdlp,maxflow
+#    Uses normal PARALLEL workers, not ALGORITHM_SUITE. Disable non-Falkor vendors.
+#  ALGORITHM_RATIO_PER_ALGORITHM (default 0.0025 only when ALGORITHMS set; requires ALGORITHMS)
+#  WORKLOAD_SEED (default 42 only when ALGORITHMS set; optional otherwise)
 #  FREE_PRIMARY_FALKOR_BEFORE_SECOND_RUN (default: 1)
 #  IN_SCRIPT_QUERY_PROFILE (default: empty; set in this file to force profile)
 #    baseline          - baseline query set
 #    extended-core     - baseline + extended core queries
 #    fixture-dependent - extended-core + fixture/index-dependent queries
 #  QUERY_PROFILE (env fallback when IN_SCRIPT_QUERY_PROFILE is empty; default: baseline)
+#
+# Algorithm suite (opt-in; handled above before any wipe/load):
+#  ALGORITHM_SUITE=1 selects `benchmark algorithms` via scripts/algorithm_suite.sh
+#  ALGORITHMS ALGORITHM_MODE ALGORITHM_GRAPH ALGORITHM_REPETITIONS ALGORITHM_WARMUPS
+#  ALGORITHM_SEED ALGORITHM_TIMEOUT_MS ALGORITHM_REQUESTS ALGORITHM_SHARE
+#  ALGORITHM_WRITE_RATIO ALGORITHM_ALLOW_MIXED_WRITES ALGORITHM_SKIP_UNSUPPORTED
+#  ALGORITHM_PREPARE_WEIGHTED BINARY RESULTS_DIR
+#  mixed uses independent algorithm/ordinary workers; writes need ALGORITHM_ALLOW_MIXED_WRITES=1
+#  (or ALGORITHM_WRITE_RATIO=0). Do not combine ALGORITHM_SUITE=1 with ENABLE_ALGO_*=1.
 #
 # Results:
 #  RESULTS_DIR (default: Results-YYMMDD-HH:MM)
@@ -104,6 +123,18 @@ FALKOR_READY_MAX_RETRIES=${FALKOR_READY_MAX_RETRIES:-30}
 FALKOR_READY_RETRY_DELAY_SECS=${FALKOR_READY_RETRY_DELAY_SECS:-2}
 FALKOR_CLEAR_MAX_RETRIES=${FALKOR_CLEAR_MAX_RETRIES:-30}
 FALKOR_CLEAR_RETRY_DELAY_SECS=${FALKOR_CLEAR_RETRY_DELAY_SECS:-1}
+# Native algorithms in the normal multi-worker OLTP workload.
+# Set ALGORITHMS=all for all ten, or select any comma-separated subset:
+# bfs,sppaths,sspaths,msf,pagerank,betweenness,harmonic,wcc,cdlp,maxflow
+# Fractions apply to ALL requests: 0.0025 means 0.25% EACH (2.5% total for all ten).
+# Example: ALGORITHMS=all QUERIES_COUNT=20000 WRITE_RATIO=0.05 gives 50 per family.
+# Keep ALGORITHM_SUITE=0 and RUN_{NEO4J,MEMGRAPH,POSTGRES,MONGO,TIGERGRAPH}=0.
+ALGORITHMS=${ALGORITHMS:-}
+if [[ -n "$ALGORITHMS" ]]; then
+  ALGORITHM_RATIO_PER_ALGORITHM=${ALGORITHM_RATIO_PER_ALGORITHM:-0.0025}
+  WORKLOAD_SEED=${WORKLOAD_SEED:-42}
+fi
+# Legacy four-family controls; leave disabled when ALGORITHMS is selected.
 ENABLE_ALGO_PAGERANK=${ENABLE_ALGO_PAGERANK:-0}
 ENABLE_ALGO_MAX_FLOW=${ENABLE_ALGO_MAX_FLOW:-0}
 ENABLE_ALGO_MSF=${ENABLE_ALGO_MSF:-0}
@@ -238,6 +269,10 @@ ALGO_QUERY_ARGS=(
   --enable-algo-msf "$ENABLE_ALGO_MSF_BOOL"
   --enable-algo-harmonic "$ENABLE_ALGO_HARMONIC_BOOL"
 )
+# Falkor-native OLTP algorithms (ALGORITHMS=...) vs legacy four-boolean flags.
+# shellcheck source=oltp_algorithm_options.sh
+source "${SCRIPT_DIR}/oltp_algorithm_options.sh"
+oltp_algorithm_options_apply
 
 # Maximum number of data rows per Memgraph LOAD CSV chunk (header row not counted).
 MEMGRAPH_CHUNK_SIZE=${MEMGRAPH_CHUNK_SIZE:-1000000}
@@ -595,7 +630,8 @@ echo "==> Generating vendor-specific query files (base=${QUERIES_FILE_BASE}, dat
 echo "==> Algorithm query toggles (pagerank=${ENABLE_ALGO_PAGERANK_BOOL}, max_flow=${ENABLE_ALGO_MAX_FLOW_BOOL}, msf=${ENABLE_ALGO_MSF_BOOL}, harmonic=${ENABLE_ALGO_HARMONIC_BOOL})"
 # Always regenerate so each selected vendor gets the latest query catalog + stable q_id fields.
 if [[ "${RUN_FALKOR}" == "1" || "${RUN_FALKOR_2}" == "1" ]]; then
-  cargo run --release --bin benchmark -- generate-queries --vendor falkor   --dataset large --size "$QUERIES_COUNT" --name "$FALKOR_QUERIES_FILE"   --write-ratio "$WRITE_RATIO" --query-profile "$QUERY_PROFILE" "${ALGO_QUERY_ARGS[@]}"
+  # Single shared Falkor query file reused by primary and secondary endpoints.
+  cargo run --release --bin benchmark -- generate-queries --vendor falkor   --dataset large --size "$QUERIES_COUNT" --name "$FALKOR_QUERIES_FILE"   --write-ratio "$WRITE_RATIO" --query-profile "$QUERY_PROFILE" "${FALKOR_ALGO_QUERY_ARGS[@]}"
 fi
 if [[ "${RUN_NEO4J}" == "1" ]]; then
   cargo run --release --bin benchmark -- generate-queries --vendor neo4j   --dataset large --size "$QUERIES_COUNT" --name "$NEO4J_QUERIES_FILE"   --write-ratio "$WRITE_RATIO" --query-profile "$QUERY_PROFILE" "${ALGO_QUERY_ARGS[@]}"
